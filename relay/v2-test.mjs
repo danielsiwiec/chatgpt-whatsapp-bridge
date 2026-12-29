@@ -78,7 +78,7 @@ function verify(request, receiver, id) {
   assert.equal(headers['webhook-signature'], 'v1,' + mac)
 }
 function runtime() {
-  return runInNewContext(source + '\n;({createRelay,config,seal,open,dispatchConversation,apiPercentiles})', {
+  return runInNewContext(source + '\n;({createRelay,config,seal,open,dispatchConversation,apiPercentiles,admitJob})', {
     Request, Response, Headers, URL, TextEncoder, TextDecoder, AbortController,
     crypto, btoa, atob, setTimeout, clearTimeout, fetch: fakeFetch,
   })
@@ -165,6 +165,83 @@ async function request(name,args={},error) {
   else assert.deepEqual(result.content,[])
   return out
 }
+// Overlap two independent requests. Keep the first ticket claimed until
+// the second starts waiting. Both must complete with exactly one device job.
+{
+  const blocked=Promise.withResolvers(), release=Promise.withResolvers()
+  const tickets=[]
+  const mailbox=()=>sql.prepare('SELECT ticket,state FROM '+prefix+'_mailbox').get()
+  duringWait=async()=>{
+    const job=await poll()
+    tickets.push(job.ticket)
+    blocked.resolve()
+    await release.promise
+    assert.equal(job.op,whatsapp?'connection_status':'status')
+    const data={read_access:true,writes_enabled:true,send_policy:'chat_review',
+      ...(whatsapp?{connected:true,attachments_enabled:true}:{contacts_access:true,reactions_enabled:false})}
+    assert.equal(await finish(job,{data}),204)
+  }
+  const check=request('connection_status')
+  await Promise.race([blocked.promise,check.then(()=>assert.fail('Expected an active job'))])
+  const began=t
+  duringWait=async()=>{
+    assert.equal(mailbox().ticket,tickets[0])
+    assert.equal(mailbox().state,'claimed')
+    release.resolve()
+    assert.equal((await check).data.connected,true)
+    duringWait=async()=>{
+      const job=await poll()
+      tickets.push(job.ticket)
+      assert.equal(job.op,whatsapp?'recent_messages':'recent')
+      assert.equal(job.args.contact,'Example')
+      const data={resolution:'not_found',candidates:[],truncated:false,...(!whatsapp&&{messages:[]})}
+      assert.equal(await finish(job,{data}),204)
+    }
+  }
+  const lookup=await request('get_messages',{contact:'Example'})
+  assert.equal(lookup.data.resolution,'not_found')
+  assert.ok(t>began && t-began<4000)
+  assert.equal(tickets.length,2)
+  assert.equal(new Set(tickets).size,2)
+  assert.equal(mailbox(),undefined)
+
+  // A held slot bounds contention. Only unadmitted single-job reads wait.
+  const ticket=randomUUID()
+  sql.prepare('INSERT INTO '+prefix+"_mailbox VALUES(1,?,?,'claimed','')").run(ticket,t+9000)
+  const start=t
+  const busy=await request('list_conversations',{query:'Example'},'busy')
+  assert.ok(t>start && t-start<=4000)
+  assert.match(busy.next_action,/retrying a read/)
+  const after=t
+  await request('prepare_message',{transport:whatsapp?'whatsapp':'imessage',
+    chat_id:String(live.chat_id),text:'Unsent fixture'},'busy')
+  assert.equal(t,after)
+  assert.equal(mailbox().ticket,ticket)
+  sql.prepare('DELETE FROM '+prefix+'_mailbox WHERE ticket=?').run(ticket)
+}
+
+// A cancelled or late waiter cannot claim a newly opened slot. Ambiguous
+// database failures must propagate without another insert.
+{
+  const op=whatsapp?'connection_status':'status'
+  for (const outcome of ['abort','late','error','accepted']) {
+    let attempts=0
+    const controller=new AbortController()
+    const insert={bind:()=>({run:()=>{
+      attempts++
+      if (outcome==='error') throw Error('database unavailable')
+      return {meta:{changes:outcome==='accepted'?1:0}}
+    }})}
+    const pause=async()=>{ if (outcome==='abort') controller.abort(); else t+=4500 }
+    const job=api.admitJob(insert,op,randomUUID(),t+10000,'fixture',now,pause,controller.signal)
+    if (outcome==='error') await assert.rejects(job,/database unavailable/)
+    else await job
+    assert.equal(attempts,1,outcome)
+  }
+}
+console.log('PASS overlapping device reads, bounded contention, cancellation and single admission')
+
+
 const samples=Array.from({length:20},(_,i)=>({detected_at:t,send_submitted_at:t+(i+1)*10}))
 assert.deepEqual({...api.apiPercentiles(samples).detection_to_submission},{n:20,p50_ms:100,p95_ms:190})
 const catalog=(await rpc('tools/list')).result.tools
@@ -278,14 +355,14 @@ assert.equal((await status()).latency.stages.acceptance_to_task.p95_ms,137000)
 assert.equal((await status()).latency.stages.task_to_first_read.p50_ms,200)
 assert.equal((await status()).latency.stages.phone_ingress_to_detection.n,0)
 assert.equal((await status()).latency.stages.source_to_detection.p50_ms,1000)
-// Correlate a real MCP prepare → asynchronous ID-only send → device result
-// → receipt with the fetched batch. The synthetic device has no network.
-{
+// Exercise MCP preparation, ID-only submission, device confirmation and
+// receipt lookup. Link timing only when replying to an already fetched page.
+async function sendFixture(id,reply_cursor) {
   const wa = transport === 'whatsapp'
   const draft_id = randomUUID(), text = 'Synthetic support answer', recipient = '+12025550123'
   const target = wa ? {chat_id:live.chat_id} : {recipient}
   const payload = {draft_id,...target,text}
-  const args = {transport,...target,text,reply_cursor:head.cursor}
+  const args = {transport,...target,text,reply_cursor}
   duringWait = async () => {
     const job = await poll()
     assert.equal(job.op,wa ? 'prepare_whatsapp' : 'sms_draft')
@@ -306,18 +383,21 @@ assert.equal((await status()).latency.stages.source_to_detection.p50_ms,1000)
   const sendJob = await poll()
   assert.equal(sendJob.op,wa ? 'send_whatsapp' : 'submit_sms')
   assert.deepEqual({...sendJob.args},payload)
-  const message_id = wa ? 'outgoing.701' : 701
+  const message_id = wa ? 'outgoing.'+id : id
   const data = wa ? {draft_id,...target,status:'submitted',message_id} : {status:'sent',message_id}
   assert.equal(await finish(sendJob,{data}),204)
   const receipt = await request('get_send_status',{correlation_id:draft_id})
   assert.equal(receipt.data.status,'sent')
   assert.equal(receipt.data.message_id,String(message_id))
   if (wa) assert.equal(receipt.data.evidence,'whatsapp_client_sent')
-  assert.equal(receipt.data.timing.send_status,'sent')
-  assert.equal(receipt.data.timing.send_submitted_at,queued.data.queued_at)
-  assert.ok(receipt.data.timing.send_confirmed_at>=receipt.data.timing.send_submitted_at)
+  if (reply_cursor) {
+    assert.equal(receipt.data.timing.send_status,'sent')
+    assert.equal(receipt.data.timing.send_submitted_at,queued.data.queued_at)
+    assert.ok(receipt.data.timing.send_confirmed_at>=receipt.data.timing.send_submitted_at)
+  }
   assert.equal((await request('send_message',{draft_id})).data.status,'sent')
 }
+await sendFixture(701,head.cursor)
 
 const stages=(await status()).latency.stages
 assert.equal(stages.submission_to_confirmation.n,1)
@@ -344,9 +424,21 @@ const position=whatsapp?104:103
 const lost=await collect(position)
 mode=503
 const before=t
-duringWait=async()=>assert.equal(await finish(lost,page(position,[message(105,200)])),204)
-const fallback=await pending({wait_seconds:30})
-assert.equal(fallback.messages.length,1)
+// Suspend the 30 s fallback at its first sleep. A second request must be
+// able to prepare, submit and confirm a send before the wait resumes, even
+// with a stream collection already in flight and the callback unavailable.
+const sleeping=Promise.withResolvers(), resume=Promise.withResolvers()
+duringWait=()=>{ sleeping.resolve(); return resume.promise }
+const waitingForReply=pending({wait_seconds:30})
+await Promise.race([sleeping.promise,waitingForReply.then(()=>assert.fail('Expected a live wait'))])
+assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM '+prefix+'_mailbox').get().n,0)
+await sendFixture(702)
+assert.ok(t-before<3000)
+assert.equal(await finish(lost,page(position,[message(105,200)])),204)
+resume.resolve()
+const fallback=await waitingForReply
+assert.deepEqual(fallback.messages.map(x=>x.message_id),[whatsapp?'message.105':'105'])
+assert.equal(fallback.replayed,false)
 assert.ok(t-before<3000)
 await drain()
 mode=200
@@ -408,4 +500,4 @@ await drain()
   assert.equal(await status(),whatsapp?'sent':'submitted')
 }
 sql.close()
-console.log('PASS 11-tool contract and registration, delayed tasks, 15–30 s fallback, latency, deduplication, one-shot and persistent acknowledgements')
+console.log('PASS 11-tool contract and registration, delayed tasks, 15–30 s fallback concurrent with sends, latency, deduplication, one-shot and persistent acknowledgements')

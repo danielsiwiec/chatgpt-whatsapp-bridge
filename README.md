@@ -42,6 +42,8 @@ Register `reply.received` once with the chat ID and transport. For a monitor alr
 
 Live support prioritizes a chat for 30 minutes and targets detection within three seconds. A running client can wait 15–30 seconds for a fallback check. [Latency diagnostics](docs/tools.md#live-support-and-timing) include per-stage p50 and p95 values. Phone arrival time is unavailable. Device sync and ChatGPT task scheduling can delay responses.
 
+The bridge runs [one foreground device job at a time](docs/tools.md#concurrent-requests). Routine reads can wait up to four seconds for a free slot. Waiting for a reply leaves the slot available for sending.
+
 ## Get started
 
 Use an Apple silicon Mac running macOS 13 or newer, Xcode Command Line Tools, Python 3.11+ and Node.js 24+. You need access to ChatGPT Sites with private MCP hosting, D1, runtime secrets and a service credential. Keep your Mac awake and signed in while the bridge is in use.

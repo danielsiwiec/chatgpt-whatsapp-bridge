@@ -171,7 +171,7 @@ const ticket = {chat_id:id,after_message_id:'out1',cursor:7,account_tag:'1'.repe
 assert.equal((await request('/',undefined,owner)).status,200)
 await check(request('/',undefined,'other'),403)
 await check(request('/mcp',undefined,owner),405)
-assert.equal((await rpc('initialize',{})).serverInfo.version,'2.0.1')
+assert.equal((await rpc('initialize',{})).serverInfo.version,'2.0.2')
 assert.equal((await rpc('tools/list',{})).tools.length,14)
 const published = (await rpc('tools/list',{},'',sending)).tools
 assert.equal(published.length,19)
