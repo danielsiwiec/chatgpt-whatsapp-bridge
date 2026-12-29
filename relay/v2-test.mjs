@@ -171,7 +171,26 @@ const catalog=(await rpc('tools/list')).result.tools
 const names=['list_conversations','get_messages','prepare_message','send_message','get_send_status','subscribe',
   'unsubscribe','get_pending','acknowledge','read_attachment','connection_status']
 assert.deepEqual(catalog.map(t=>t.name),names)
-assert.ok(!JSON.stringify(catalog).includes('conversation.reply'))
+const publicSchema=JSON.stringify(catalog)
+assert.doesNotMatch(publicSchema,/conversation\.reply|recent_messages|watch_id|No local paths/i)
+if (whatsapp) assert.doesNotMatch(publicSchema,/\bsms\b|\bmms\b|imessage|short_code|sms_address|"recipient"/i)
+const prepare=catalog.find(t=>t.name==='prepare_message')
+for (const field of ['recipient','short_code']) assert.equal(field in prepare.inputSchema.properties,!whatsapp)
+assert.deepEqual(prepare._meta['openai/fileParams'],['file'])
+assert.match(prepare.inputSchema.properties.file.description,/client uploads/i)
+assert.match(catalog[3].description,/per-draft review/)
+for (const tool of catalog) {
+  const {data,error,next_action}=tool.outputSchema.properties
+  assert.ok(Object.keys(data.properties).length,tool.name)
+  assert.ok(error.description && next_action.description)
+}
+const schemaOf=name=>catalog.find(t=>t.name===name).outputSchema.properties
+const pageFields=schemaOf('get_pending').data.properties
+for (const key of ['subscription_id','cursor','messages','replayed','already_handled','already_claimed','more_pending','latency'])
+  assert.ok(pageFields[key],key)
+assert.ok(schemaOf('get_pending').subscription.properties.notification_expires_at)
+assert.ok(schemaOf('get_messages').data.properties.next_before_message_id)
+assert.ok(schemaOf('get_send_status').data.properties.correlation_id)
 assert.deepEqual(Object.keys(catalog[3].inputSchema.properties),['draft_id'])
 await request('send_message',{draft_id:randomUUID(),text:'changed'},'invalid_arguments')
 await request('send_sms',{},'operation_disabled')
@@ -181,7 +200,9 @@ const target={chat_id:String(live.chat_id),transport}
 const name='reply.received'
 const eventsList=(await rpc('events/list')).result.events
 assert.deepEqual(eventsList.map(e=>e.name),[name])
-for (const field of ['chat_id','watch_id','transport']) assert.ok(eventsList[0].inputSchema.properties[field])
+assert.doesNotMatch(JSON.stringify(eventsList),/watch_id/)
+assert.deepEqual(eventsList[0].payloadSchema.required,['subscription_id'])
+for (const field of ['chat_id','subscription_id','transport']) assert.ok(eventsList[0].inputSchema.properties[field])
 const register=(delivery,filter,options={})=>rpc('events/subscribe',{name,arguments:filter,delivery,...options})
 const remove=(delivery,filter)=>rpc('events/unsubscribe',{name,arguments:filter,delivery:{mode:'webhook',url:delivery.url}})
 const direct={...target,live_support:true}
@@ -199,15 +220,22 @@ assert.ok(registration.id)
 assert.equal(pin,null)
 verify(events.at(-1),endpoint,registration.id)
 const n=events.length
+const missing={subscription_id:randomUUID()}
+assert.equal((await register(endpoint,missing)).error.data.reason,'subscription_not_found')
+assert.deepEqual((await remove(endpoint,missing)).result,{})
 await register(endpoint,{...direct,live_support:false})
 assert.equal((await request('get_pending',{...target,status_only:true})).subscription.live_support,false)
 await register(endpoint,direct)
 const current=await request('subscribe',target)
 const gen=current.data.subscription_id
 const filter=current.data.event.arguments
-assert.deepEqual(current.data.event,{name,arguments:{watch_id:gen}})
+assert.deepEqual(current.data.event,{name,arguments:{subscription_id:gen}})
 assert.equal(current.subscription.notifications,'active')
 assert.equal(current.subscription.live_support,true)
+for (const extra of [{watch_id:gen},target]) {
+  assert.equal((await register(endpoint,{...filter,...extra})).error.data.reason,'invalid_parameters')
+}
+assert.equal((await register(endpoint,{watch_id:gen})).result.id,registration.id)
 assert.equal((await register(endpoint,filter)).result.id,registration.id)
 assert.equal((await register(endpoint,direct)).result.id,registration.id)
 assert.equal(events.length,n)
@@ -226,7 +254,7 @@ await held.started.promise
 const sent=events.at(-1)
 verify(sent,endpoint,registration.id)
 assert.equal(sent.event.name,name)
-assert.deepEqual(sent.event.data,{watch_id:gen})
+assert.deepEqual(sent.event.data,{subscription_id:gen})
 assert.equal(await finish(a,page1),409)
 assert.equal(await finish(await collect(101),page(101,[message(102,1000),message(103,60000)])),204)
 assert.equal(batches(gen).length,2)
@@ -336,7 +364,7 @@ assert.equal(sql.prepare('SELECT count(*) AS n FROM observed_replies').get().n,0
 pin=live
 const once=await request('subscribe',{...direct,mode:'once',timeout_seconds:30})
 assert.equal(once.subscription.notifications,'unregistered')
-const stable=once.data.event.arguments
+const stable={watch_id:once.data.subscription_id}
 assert.ok((await register(endpoint,stable)).result.id)
 const second=receiver()
 assert.ok((await register(second,stable)).result.id)
@@ -344,6 +372,7 @@ await remove(endpoint,stable)
 const oncePage=await collect(100)
 assert.equal(await finish(oncePage,page(100,[message(101,500)])),204)
 await drain()
+assert.deepEqual(events.at(-1).event.data,stable)
 const last=await request('get_pending',target)
 assert.equal(last.subscription.status,'completed')
 assert.equal(last.subscription.notifications,'active')

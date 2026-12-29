@@ -105,7 +105,7 @@ Run `./scripts/test.sh` from this checkout. Finish any pending send or review be
 
 4. Open a fresh ChatGPT session. Verify `connection_status`, the [shared tool list](tools.md) and the single `reply.received` event. Expect eight tools in read-only mode and 11 with sending enabled. No send or live subscription is needed for this check.
 
-Update existing notification tasks to use `reply.received`. Register the selected chat and transport directly if the host supports this. Otherwise use the stable `watch_id` from `subscribe`. Preserve each existing chat position, verify registration and retire duplicate tasks. Replace temporary watches only after checking for unhandled replies. See [monitoring and migration](tools.md#monitoring-an-ongoing-conversation).
+Update existing notification tasks to use `reply.received`. Register the selected chat and transport directly if the host supports this. Otherwise pass `data.event.arguments` from `subscribe` unchanged. It contains the stable `subscription_id`. Preserve each existing chat position, verify registration and retire duplicate tasks. Replace temporary watches only after checking for unhandled replies. See [monitoring and migration](tools.md#monitoring-an-ongoing-conversation).
 
 ## Pausing and troubleshooting
 

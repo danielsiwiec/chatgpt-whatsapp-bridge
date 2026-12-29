@@ -38,7 +38,7 @@ The Mac makes outbound requests and needs no inbound port. The relay runs in a p
 
 Ask “Follow this conversation about my booking for 30 minutes. Alert me to each reply and ask me before sending anything.” A [conversation subscription](docs/tools.md#monitoring-an-ongoing-conversation) keeps a single position in the chat across sends. Use `mode: "once"` for one batch. Persistent monitoring continues until cancelled, even after live priority ends.
 
-ChatGPT can register `reply.received` directly with the chat ID and transport. If the host accepts only a watch ID, use the stable event filter returned by `subscribe`. The host must supply the callback. Handle pending messages in order and acknowledge each batch after processing it. On request, stop collection and clear queued copies with `unsubscribe`.
+Register `reply.received` once with the chat ID and transport. For a monitor already created with `subscribe`, register its `data.event.arguments` containing the stable `subscription_id`. The host supplies the callback. Handle pending messages in order and [acknowledge each fetched batch](docs/tools.md#handle-replies-before-housekeeping) after processing it. On request, stop collection and clear queued copies with `unsubscribe`.
 
 Live support prioritizes a chat for 30 minutes and targets detection within three seconds. A running client can wait 15–30 seconds for a fallback check. [Latency diagnostics](docs/tools.md#live-support-and-timing) include per-stage p50 and p95 values. Phone arrival time is unavailable. Device sync and ChatGPT task scheduling can delay responses.
 
@@ -56,7 +56,9 @@ Follow the [setup guide](docs/setup.md) to publish a private relay, enroll the M
 
 ## Optional sending
 
-Sending is off by default. Enable it on both the Mac and relay. Use `prepare_message` with an explicit transport, one destination and either text or a selected ChatGPT upload. Confirm the resolved recipients and complete message or file details, then wait for explicit approval. Monitor only the conversation and time window the user requests. Monitoring alone never authorizes sending.
+Sending is off by default. Enable it on both the Mac and relay. Use `prepare_message` with an explicit transport, one destination and either text or a [selected upload](docs/tools.md#attachments).
+
+By default, show the resolved recipients, transport and full text or file details and wait for approval of each draft. The user can [explicitly waive individual review](docs/tools.md#authorization-and-immutable-drafts) in this conversation for one verified destination, transport, purpose and bounded period or stopping condition. Monitoring alone never authorizes sending.
 
 Confirm unsaved profile warnings and masked destination hints. Groups require a selected chat ID. Review the group name and member count. The Mac rechecks the account, destination and synced roster. [Attachments](docs/tools.md#attachments) support PDF, JPEG, PNG and plain text up to 2 MiB.
 

@@ -17,7 +17,7 @@ The Swift helper makes outbound HTTPS requests to the enrolled origin and reject
 
 ## Conversation monitoring
 
-The relay encrypts the selected chat, callback details and pending batches. It retains opaque deduplication keys for observed messages for the lifetime of the queue. Opaque identifiers, observation keys, cursor and scheduling details, stage timestamps and outcome codes can reveal activity patterns. Signed `reply.received` callbacks use verified HTTPS destinations and an opaque `watch_id`. Fetching the pending batch through the owner’s tools brings its contents into ChatGPT. A callback never authorizes a send.
+The relay encrypts the selected chat, callback details and pending batches. It retains opaque deduplication keys for observed messages for the lifetime of the queue. Opaque identifiers, observation keys, cursor and scheduling details, stage timestamps and outcome codes can reveal activity patterns. Signed `reply.received` callbacks use verified HTTPS destinations and an opaque `subscription_id`. Fetching the pending batch through the owner’s tools brings its contents into ChatGPT. A callback never authorizes a send.
 
 **Persistent monitoring continues after live priority ends.** The relay holds up to 64 pending batches per subscription. At capacity it pauses collection. Acknowledging a batch clears its encrypted message payload. Cursor and timing records remain for up to 24 hours for acknowledgement retries and latency reporting, with cleanup on later activity. A one-shot subscription stops after one batch or timeout. Its remaining data expires after 24 hours unless removed sooner.
 
@@ -25,7 +25,7 @@ Removing a callback from a tool-created subscription leaves collection active. R
 
 ## Files and optional sending
 
-Requested files may contain sensitive or malicious content. The bridge checks the 2 MiB limit and allowed type. Larger files travel in bounded encrypted chunks. The relay accepts selected ChatGPT upload references and excludes local paths from the tool interface. It does not scan for malware. The client can receive a chat and message ID in local process arguments for a requested download. Transfers use temporary private directories. Interrupted transfers can leave files on disk.
+Requested files may contain sensitive or malicious content. The bridge checks the 2 MiB limit and allowed type. Larger files travel in bounded encrypted chunks. A local client can use a path to upload the selected file. The relay receives the upload reference and rejects raw paths. It does not scan for malware. The client can receive a chat and message ID in local process arguments for a requested download. Transfers use temporary private directories. Interrupted transfers can leave files on disk.
 
 The relay and Mac must both opt in to sends. The local agent stores one short-lived draft in memory and consumes it before attempting submission. It rechecks the account, destination, draft contents and synced group membership. Group membership can change after the last sync. A WhatsApp profile name can be misleading. Verify unrecognized destinations in WhatsApp.
 
@@ -33,7 +33,7 @@ The relay and Mac must both opt in to sends. The local agent stores one short-li
 
 The relay keeps encrypted receipts for up to 15 minutes after admission. They include correlation, status and timing information and may contain message and chat identifiers. They omit the outgoing text and file content. Retrieve status using `get_send_status` and the draft ID. A timeout can occur after submission. Never retry an uncertain send automatically. A `reply_cursor` links the response timing to a pending batch. It grants no permission to send.
 
-Authorize only the identified chat, transport, purpose and time window. Review each exact draft and obtain explicit approval. The app cannot prove that ChatGPT displayed a draft or received consent. Leave sending disabled if you require independent human approval.
+The agent must obtain explicit approval of each complete draft by default. Only the user can [waive individual review](docs/tools.md#authorization-and-immutable-drafts) in the current conversation for a verified recipient or chat, transport, purpose and bounded duration or stopping condition. The agent checks every draft against this scope. Permission ends on revocation, completion or expiry and never covers added recipients, changes outside scope or uncertain retries. The bridge has no approval flag and cannot verify consent. Leave sending disabled if you require independent human approval.
 
 ## Revoking access
 
