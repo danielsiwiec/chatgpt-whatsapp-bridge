@@ -34,6 +34,12 @@ flowchart LR
 
 The Mac makes outbound requests and needs no inbound port. The relay runs in a private Site restricted to the owner. Each installation uses a separate enrollment. The public source includes a template for the Site and synthetic test data.
 
+## Live conversations
+
+Ask ChatGPT to follow a specific chat until you say stop. A [conversation subscription](docs/tools.md#monitoring-an-ongoing-conversation) keeps collecting incoming messages across sends. The relay stores encrypted batches until ChatGPT acknowledges them or you cancel. Short, one-off watches are still available.
+
+Live support prioritizes that chat for 30 minutes and targets detection within three seconds. Automatic notifications require a ChatGPT event task for `conversation.reply`. Task scheduling and device sync can add delay. You can check pending replies even if a notification fails.
+
 ## Get started
 
 Use an Apple silicon Mac running macOS 13 or newer, Xcode Command Line Tools, Python 3.11+ and Node.js 24+. You need access to ChatGPT Sites with private MCP hosting, D1, runtime secrets and a service credential. Keep your Mac awake and signed in while the bridge is in use.
@@ -50,7 +56,7 @@ Follow the [setup guide](docs/setup.md) to publish a private relay, enroll the M
 
 Sending is off by default. Both the relay and the Mac must opt in. ChatGPT should show the resolved recipient and full message or file details and wait for explicit approval. Unsaved profile names carry a warning and a masked destination hint. The Mac checks the reviewed draft, destination, account and synced group membership again before one submission attempt. Drafts expire after three minutes.
 
-The bridge cannot verify what a person saw or said in ChatGPT. A successful submission does not establish delivery. Check WhatsApp before taking further action on an uncertain result.
+The bridge cannot verify what a person saw or said in ChatGPT. For a fast [submission receipt](docs/tools.md#submission-receipts), set `async_receipt: true` when sending text or a file. Use `check_whatsapp_send` to retrieve the outcome and message ID. Submission does not establish delivery. Check WhatsApp before taking further action on an uncertain result.
 
 ## Source map
 

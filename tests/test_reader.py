@@ -279,6 +279,72 @@ class ReaderTests(unittest.TestCase):
         self.assertFalse(second["truncated"])
         self.assertEqual([m["message_id"] for m in second["messages"]], ["r20"])
 
+    def test_subscribe_from_now_uses_arrival_order_and_both_directions(self):
+        self.insert("newest", ts=81)
+        anchor = self.reader.anchor(self.alice, from_now=True)
+        self.assertEqual(set(anchor), {"chat_id", "cursor", "after_message_id", "from_now"})
+        self.assertIs(anchor["from_now"], True)
+        self.assertEqual(anchor["after_message_id"], "newest")
+        self.assertEqual(self.reader.replies(anchor), dict(messages=[], truncated=False, cursor=anchor["cursor"]))
+        self.assertEqual(self.reader.anchor(self.group, from_now=True)["after_message_id"], "g1")
+        self.insert("delayed", ts=80)
+        self.insert("mine", sent=1)
+        self.insert("other", jid=GROUP)
+        self.insert("tie", ts=80)
+        self.insert("backward", ts=70)
+        first = self.reader.replies(anchor)
+        self.assertEqual([m["message_id"] for m in first["messages"]], ["delayed", "tie", "backward"])
+        self.assertEqual(self.reader.replies(anchor), first)
+        self.assertEqual(self.reader.anchor(self.alice, from_now=True)["after_message_id"], "backward")
+        self.insert("mostRecentSent", ts=65, sent=1)
+        self.assertEqual(self.reader.anchor(self.alice, from_now=True)["after_message_id"], "mostRecentSent")
+        self.insert("next", ts=60)
+        later = self.reader.replies({**anchor, "cursor": first["cursor"]})
+        self.assertEqual([m["message_id"] for m in later["messages"]], ["next"])
+
+    def test_subscription_after_specific_outgoing_includes_delayed_arrivals(self):
+        anchor = self.reader.anchor(self.alice, "a1", arrival_order=True)
+        self.insert("delayed", ts=95)
+        page = self.reader.replies(anchor)
+        self.assertEqual([m["message_id"] for m in page["messages"]], ["a2", "a3", "delayed"])
+        with self.assertRaisesRegex(Problem, "^outgoing_message_required$"):
+            self.reader.anchor(self.alice, "a2", arrival_order=True)
+        with self.assertRaisesRegex(Problem, "^message_not_found$"):
+            self.reader.anchor(self.group, "a1", arrival_order=True)
+        with self.assertRaisesRegex(Problem, "^invalid_arguments$"):
+            self.reader.anchor(self.alice, "a1", from_now=True)
+        with self.assertRaisesRegex(Problem, "^invalid_arguments$"):
+            self.reader.anchor(self.alice, arrival_order=True)
+
+    def test_subscription_boundaries_and_retry_preserve_every_row(self):
+        anchor = self.reader.anchor(self.alice, from_now=True)
+        for cursor in (True, 0, 1, -1, "abc", 2**53):
+            with self.assertRaisesRegex(Problem, "^invalid_anchor$"):
+                self.reader.replies({**anchor, "cursor": cursor})
+        expected = []
+        for i in range(46):
+            expected.append(f"reply{i}")
+            self.insert(expected[-1], text="🐳" * 1500 if i < 10 else "ok", ts=1000-i)
+        messages, sizes = [], []
+        while True:
+            page = self.reader.replies(anchor)
+            self.assertEqual(self.reader.replies(anchor), page)
+            self.assertLess(len(json.dumps(page, ensure_ascii=False).encode()), 38 * 1024)
+            sizes.append(len(page["messages"]))
+            messages.extend(m["message_id"] for m in page["messages"])
+            self.assertGreater(page["cursor"], anchor["cursor"])
+            anchor["cursor"] = page["cursor"]
+            if not page["truncated"]:
+                break
+        self.assertLess(sizes[0], 20)
+        self.assertIn(20, sizes)
+        self.assertEqual(messages, expected)
+        self.assertEqual(self.reader.replies(anchor), dict(messages=[], truncated=False, cursor=anchor["cursor"]))
+        self.db.execute("DELETE FROM messages WHERE chat_jid=?", (ALICE,))
+        self.db.commit()
+        with self.assertRaisesRegex(Problem, "^anchor_not_found$"):
+            self.reader.anchor(self.alice, from_now=True)
+
     def test_invalid_arguments_do_not_expand_scope(self):
         for args in ({"contact": "", "chat_id": self.alice}, {"direction": "x"}, {"view": "x"},
                      {"chat_id": ALICE}, {"limit": True}, {"limit": 21}, {"limit": 0}):

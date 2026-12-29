@@ -35,6 +35,17 @@ def _require(condition, code="invalid_arguments"):
         raise Problem(code)
 
 
+def _watch_scope(account, anchor):
+    if "from_now" not in anchor:
+        return account
+    # A persistent selector survives the original message being deleted.
+    # Bind its immutable fields to the same account across worker restarts.
+    _require(anchor["from_now"] is True and isinstance(anchor["chat_id"], str)
+             and isinstance(anchor["after_message_id"], str))
+    scope = "\0".join(("whatsapp/arrival/v1", account, anchor["chat_id"], anchor["after_message_id"]))
+    return hashlib.sha256(scope.encode()).hexdigest()
+
+
 def _displayable(value, limit, *, multiline=False):
     allowed = "\n\u200d" if multiline else "\u200d"
     return (type(value) is str and 0 < len(value) <= limit and not _JID.search(value)
@@ -176,12 +187,22 @@ class Inbox:
             if op in _READS:
                 result = self._lookup(self.reader.read, op, args)
             elif op == "await_reply":
-                _require(set(args) in ({"chat_id"}, {"chat_id", "after_message_id"}))
-                anchor = self.reader.anchor(args["chat_id"], args.get("after_message_id"))
-                result = {**anchor, "account_tag": tag}
+                if "from_now" in args:
+                    _require(set(args) == {"chat_id", "from_now"} and args["from_now"] is True)
+                    anchor = self.reader.anchor(args["chat_id"], from_now=True)
+                elif "arrival_order" in args:
+                    _require(set(args) == {"chat_id", "after_message_id", "arrival_order"}
+                             and args["arrival_order"] is True and type(args["after_message_id"]) is str)
+                    anchor = self.reader.anchor(args["chat_id"], args["after_message_id"], arrival_order=True)
+                else:
+                    _require(set(args) == {"chat_id"} or set(args) == {"chat_id", "after_message_id"}
+                             and type(args["after_message_id"]) is str)
+                    anchor = self.reader.anchor(args["chat_id"], args.get("after_message_id"))
+                result = {**anchor, "account_tag": _watch_scope(tag, anchor)}
             elif op == "poll_reply":
-                _require(set(args) == {"chat_id", "after_message_id", "cursor", "account_tag"})
-                _require(args["account_tag"] == tag, "account_changed")
+                fields = {"chat_id", "after_message_id", "cursor", "account_tag"}
+                _require(set(args) in (fields, fields | {"from_now"}))
+                _require(args["account_tag"] == _watch_scope(tag, args), "account_changed")
                 result = self.reader.replies({k: v for k, v in args.items() if k != "account_tag"})
             elif op == "read_attachment":
                 result = self._download(args)

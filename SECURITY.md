@@ -17,11 +17,21 @@ The Swift helper makes outbound HTTPS requests to the enrolled origin and reject
 
 Watch selectors, reply batches and subscription details are encrypted in D1. Identifiers, scheduling metadata and registration outcomes can be stored separately. Watch data expires ten minutes after the watch deadline. Subsequent activity removes expired rows. Signed notification callbacks use approved HTTPS destinations and carry the watch ID. The owner must request the actual results.
 
+## Persistent conversation monitoring
+
+With `subscribe_conversation`, the Mac keeps checking the selected chat even after live priority ends or the notification task expires. The relay encrypts the selector, callback details and pending message batches in D1. Opaque identifiers, timings, queue state and outcome codes remain visible. These can reveal patterns of activity. Signed `conversation.reply` events carry opaque subscription and batch identifiers and a detection time. Fetching replies through the owner’s tools brings the messages into ChatGPT.
+
+**Unacknowledged batches have no time-based expiry.** The relay holds up to 64 batches per subscription and then pauses collection. Acknowledging a batch clears its encrypted message payload. Timing and cursor records remain for repeat acknowledgements for up to 24 hours, with cleanup on later activity.
+
+Use `unsubscribe_conversation` to end monitoring and discard queued copies. Removing a callback, pausing the Mac or deleting a ChatGPT task alone leaves the queue in place. Cancellation leaves the original messages and any prior ChatGPT results intact. Backups may retain earlier data.
+
 ## Files and optional sending
 
 Requested files may contain sensitive or malicious content. The bridge checks the size and allowed type. It does not scan for malware. The client can receive a chat and message ID in local process arguments for a requested download. Transfers use temporary private directories. Interrupted transfers can leave files on disk.
 
 The relay and Mac must both opt in to sends. The local agent stores one short-lived draft in memory and consumes it before attempting submission. It rechecks the account, destination, draft contents and synced group membership. Group membership can change after the last sync. A WhatsApp profile name can be misleading. Verify unrecognized destinations in WhatsApp.
+
+For both immediate and asynchronous submissions, the relay keeps an encrypted receipt for 15 minutes. It contains the draft and chat IDs, status, timings, and any message ID or failure reason. The receipt excludes message text, file names and file contents. Cleanup of expired records can require later activity. The read-only `check_whatsapp_send` tool never resubmits the draft.
 
 Conversational approval is handled by ChatGPT. The bridge cannot establish whether a person saw or approved the draft. Leave sending disabled if you require independent approval. A timeout can occur after submission. Never retry automatically.
 

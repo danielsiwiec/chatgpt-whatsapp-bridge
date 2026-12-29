@@ -1,6 +1,6 @@
 # Set up the WhatsApp plugin
 
-Install this bridge for one WhatsApp account and one ChatGPT Site owner. Use a fresh installation on a Mac you trust. The installer refuses an existing bridge or login job. Keep any existing deployment, enrollment and archive separate.
+Install this bridge for one WhatsApp account and one ChatGPT Site owner. Use a Mac you trust. For a new installation, the installer refuses an existing bridge or login job. For an existing linked account, use the [upgrade steps](#upgrading-an-existing-installation).
 
 ## 1. Check the Mac and Site
 
@@ -21,8 +21,8 @@ The suite uses synthetic accounts. On macOS it compiles the Swift tests and sign
 
 1. Create a new Site restricted to its owner. Use **WhatsApp** as the plugin name. Use the contents of [relay/](../relay) as the root of the private Site source.
 2. Preserve the project ID assigned by Sites. In the **private project**, use [the template](../relay/.openai/hosting.example.json) to configure `.openai/hosting.json`. Set `project_id` to your assigned ID, `capabilities` to `["mcp"]`, `d1` to `"DB"` and `r2` to `null`. Omit `static`. Keep both the example and the real manifest in the private project. Only the example belongs in a public fork.
-3. From the private project root, run `npm test` and `npm run build`. The output in `dist/` contains the Worker at `server/index.js`, the hosting manifest and three D1 migrations in `drizzle/`.
-4. Publish privately using Sites. Confirm that the database binding is named `DB`. The migrations create `bridge_mailbox`, `bridge_poll_guard`, `bridge_watches` and `reply_subscriptions`. Keep the Site private. The unconfigured relay advertises no tools.
+3. From the private project root, run `npm test` and `npm run build`. The output in `dist/` contains the Worker at `server/index.js`, the hosting manifest and all D1 migrations in `drizzle/`.
+4. Publish privately using Sites. Confirm that the database binding is named `DB`. The migrations create `bridge_mailbox`, `bridge_poll_guard`, `bridge_watches`, `reply_subscriptions`, `conversation_streams`, `reply_batches` and `wa_receipts`. Keep the Site private. The unconfigured relay advertises no tools.
 5. Record the published HTTPS origin and obtain the service credential for this same Site through private Site management. Keep it in a password manager. The Mac uses this credential in its service authorization header.
 
 ## 3. Configure the private values
@@ -86,8 +86,29 @@ Read the [draft rules](tools.md#reviewing-a-send) first. Set `BRIDGE_ALLOW_SEND`
 
 Check the plugin's connection again. For a dry run, ask for a draft for a known contact and explicitly leave it unsent. To return to read-only mode, stop the jobs and run `./scripts/bridge start` without the flag. Remove the relay setting and republish to hide the send tools.
 
+## Upgrading an existing installation
+
+Run `./scripts/test.sh` from this checkout. Finish any pending send or review before stopping the bridge. Preserve the private project ID, hosting manifest, secrets, D1 database and Keychain enrollment.
+
+1. Update the private Site source from `relay/`. Run `npm test` and `npm run build` there. Publish the Worker with **all** migrations from `dist/drizzle/` in order. Preserve applied migrations through `0002_registration.sql` and include `0003_conversations.sql`. Verify that the new tables `conversation_streams`, `reply_batches` and `wa_receipts` exist under `DB`.
+2. For an installation from the previous release with the same pinned client and signed helpers, replace only the installed Python modules. From the repository root, run the following as the original Mac user. Keep the existing private store, signed helpers and linked session. Skip `install`, `enroll` and `link`.
+
+```sh
+./scripts/bridge status &&
+./scripts/bridge stop &&
+/usr/bin/install -m 600 bridge/__init__.py bridge/actions.py bridge/agent.py \
+  bridge/client.py bridge/reader.py "$HOME/Library/Application Support/ChatGPT WhatsApp/bridge/"
+```
+
+3. After all commands succeed, run `./scripts/bridge start` and `./scripts/bridge status`. If you already enabled reviewed sending and want to keep it, use `./scripts/bridge start --allow-send` instead of the read-only start command.
+
+4. Start a fresh ChatGPT session and check `connection_status`. Confirm that `subscribe_conversation` and `pending_replies` appear and that `check_whatsapp_send` is available when sending is enabled. No send is needed to check discovery.
+
+An existing `reply.received` watch stays temporary. To switch an active chat to [ongoing monitoring](tools.md#monitoring-an-ongoing-conversation), start from a known outgoing message ID with `after_message_id` and register `conversation.reply` on the chat. Check for duplicate message IDs during the transition. Retire the old task and watch after checking the new subscription. A saved notification task requires a client with MCP Events support.
+
 ## Pausing and troubleshooting
 
+- If a notification is late, check [conversation timing and registration](tools.md#troubleshooting-conversation-notifications). An expired callback leaves monitoring active.
 - Run `./scripts/bridge stop` to remove the two login jobs. The archive, linked session and Keychain record remain. Unlink the device in WhatsApp on your phone to revoke access.
 - If syncing stalls, check that the Mac is online and awake, the correct desktop user is active, the device is still linked and the Python executable remains available.
 - If the Mac reports connected but the plugin is unavailable, verify the Site's owner-only audience, verified email, service credential, origin, device record, owner UUID and D1 binding. Use the exact same device record on each side.

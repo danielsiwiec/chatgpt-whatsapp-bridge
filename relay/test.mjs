@@ -9,6 +9,7 @@ const sql = new DatabaseSync(':memory:')
 sql.exec(readFileSync(new URL('drizzle/0000_bridge.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0001_watches.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0002_registration.sql', import.meta.url), 'utf8'))
+sql.exec(readFileSync(new URL('drizzle/0003_conversations.sql', import.meta.url), 'utf8'))
 const mailbox = () => sql.prepare('SELECT * FROM bridge_mailbox').get()
 const owner = 'fixture-owner-091'
 const device = randomUUID()
@@ -168,9 +169,10 @@ const ticket = {chat_id:id,after_message_id:'out1',cursor:7,account_tag:'1'.repe
 assert.equal((await request('/',undefined,owner)).status,200)
 await check(request('/',undefined,'other'),403)
 await check(request('/mcp',undefined,owner),405)
-assert.equal((await rpc('tools/list',{})).tools.length,10)
+assert.equal((await rpc('initialize',{})).serverInfo.version,'1.2.0')
+assert.equal((await rpc('tools/list',{})).tools.length,14)
 const published = (await rpc('tools/list',{},'',sending)).tools
-assert.equal(published.length,14)
+assert.equal(published.length,19)
 for (const t of published) assert.equal(t.outputSchema.properties.data.type,'object')
 assert.deepEqual((await rpc('tools/list',{},owner,{BRIDGE_DEVICE:''})).tools,[])
 error(await call('connection_status',{},'other'),'owner_required')
@@ -229,13 +231,68 @@ for (const data of [
 }
 respond('send_whatsapp',args, {data:{...args,message_id:'out1',status:'submitted'}})
 assert.equal(success(await call('send_whatsapp',args,owner,sending)).data.status,'submitted')
-respond('send_whatsapp',args,{error:'draft_unavailable'})
-error(await call('send_whatsapp',args,owner,sending),'draft_unavailable')
-error(await call('send_whatsapp',args,owner,sending),'send_uncertain_do_not_retry_check_whatsapp')
+const receipt = async correlation_id =>
+  success(await call('check_whatsapp_send',{correlation_id},owner,sending)).data
+assert.equal((await receipt(args.draft_id)).message_id,'out1')
+
+// A fast receipt can be polled by the original draft ID, even if the
+// caller never sees the initial response. The Mac gets one ordinary send.
+const fast = {...args,draft_id:randomUUID()}
+const submitFast = () => call('send_whatsapp',{...fast,async_receipt:true},owner,sending)
+const before = time
+const queued = success(await submitFast()).data
+assert.equal(time,before)
+assert.equal(queued.status,'queued')
+assert.equal(queued.correlation_id,fast.draft_id)
+assert.equal((await receipt(fast.draft_id)).status,'queued')
+time += 1
+const sendJob = await claim()
+assert.equal(sendJob.op,'send_whatsapp')
+assert.deepEqual(sendJob.args,fast)
+const packet = seal('result',answer(sendJob,{data:{...fast,message_id:'out2',status:'submitted'}}))
+await check(submit(packet),204)
+await check(submit(packet),409)
+assert.equal(mailbox(),undefined)
+const recorded = await receipt(fast.draft_id)
+assert.equal(recorded.status,'submitted')
+assert.equal(recorded.chat_id,fast.chat_id)
+assert.equal(recorded.message_id,'out2')
+assert.equal(recorded.text,undefined)
+assert.deepEqual(success(await submitFast()).data,recorded)
+assert.equal(mailbox(),undefined)
+assert.deepEqual(await receipt(fast.draft_id),recorded)
+
+// The client disconnects after the Mac has claimed a synchronous send.
+// The eventual result must remain available without a second submission.
+const interrupted = {...args,draft_id:randomUUID()}
+const controller = new AbortController()
+let claimed
+asleep = async () => {
+  claimed = await claim()
+  controller.abort()
+}
+await request('/mcp',JSON.stringify({
+  jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'send_whatsapp',arguments:interrupted},
+}),owner,sending,worker,controller.signal)
+assert.deepEqual(claimed.args,interrupted)
+assert.equal((await receipt(interrupted.draft_id)).status,'queued')
+await check(submit(seal('result',answer(claimed,{
+  data:{...interrupted,message_id:'out3',status:'submitted'},
+}))),204)
+assert.equal((await receipt(interrupted.draft_id)).message_id,'out3')
+time = claimed.deadline
+
+const expired = {...args,draft_id:randomUUID()}
+respond('send_whatsapp',expired,{error:'draft_unavailable'})
+error(await call('send_whatsapp',expired,owner,sending),'draft_unavailable')
+assert.equal((await receipt(expired.draft_id)).status,'failed')
+const timedOut = {...args,draft_id:randomUUID()}
+error(await call('send_whatsapp',timedOut,owner,sending),'send_uncertain_do_not_retry_check_whatsapp')
+assert.equal((await receipt(timedOut.draft_id)).status,'uncertain')
 assert.equal(mailbox(),undefined)
 const file = {chat_id:id,filename:'note.txt',data_base64:'YWJj'}
 respond('prepare_attachment',{chat_id:id,filename:file.filename,data:file.data_base64},
-  {data:{chat_id:id,draft_id,filename:file.filename,confirmation_name:'Ann'}})
+  {data:{chat_id:id,draft_id:randomUUID(),filename:file.filename,confirmation_name:'Ann'}})
 assert.equal(success(await call('prepare_attachment',file,owner,sending)).data.filename,file.filename)
 for (const url of ['http://files.openai.com/a','https://other.invalid/a','https://files.openai.com@other.invalid/a']) {
   error(await call('prepare_attachment',{chat_id:id,file:{file_id:'x',download_url:url}},owner,sending),'attachment_unavailable')

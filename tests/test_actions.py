@@ -303,3 +303,44 @@ class ActionsTest(unittest.TestCase):
         with self.assertRaisesRegex(Problem, "account_changed"):
             Inbox(self.reader, self.client).run("poll_reply", anchor)
         self.reader.replies.assert_called_once()
+
+    def test_persistent_reply_requires_exact_scope_even_after_anchor_disappears(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "synthetic.db"
+            db = fixture(path)
+            try:
+                reader = Reader(path)
+                chat = reader.route({"contact": "Alice"})["chat_id"]
+                other = reader.route({"contact": "Bob"})["chat_id"]
+                run = Inbox(reader, self.client).run
+                anchor = run("await_reply", {"chat_id": chat, "from_now": True})
+                self.assertEqual(set(anchor), {"chat_id", "after_message_id", "cursor", "account_tag", "from_now"})
+                self.assertRegex(anchor["account_tag"], "^[a-f0-9]{64}$")
+                self.assertEqual(anchor, run("await_reply", {
+                    "chat_id": chat, "after_message_id": "a4", "arrival_order": True}))
+                db.execute("DELETE FROM messages WHERE msg_id='a4'")
+                db.execute("""INSERT INTO messages(chat_jid,msg_id,ts,from_me,text)
+                              VALUES (?, 'new', 99, 0, 'Reply')""", (ALICE,))
+                db.commit()
+                run = Inbox(reader, self.client).run
+                self.assertEqual([m["message_id"] for m in run("poll_reply", anchor)["messages"]], ["new"])
+                for update in ({"chat_id": other}, {"after_message_id": "a1"}, {"account_tag": "0" * 64},
+                               {"from_now": False}, {"from_now": 1}, {"skip": 1}):
+                    with self.assertRaises(Problem):
+                        run("poll_reply", {**anchor, **update})
+                with self.assertRaisesRegex(Problem, "^account_changed$"):
+                    run("poll_reply", {k: v for k, v in anchor.items() if k != "from_now"})
+                self.client.account.return_value = PEER
+                with self.assertRaisesRegex(Problem, "^account_changed$"):
+                    Inbox(reader, self.client).run("poll_reply", anchor)
+            finally:
+                db.close()
+
+    def test_invalid_persistent_anchor_options_are_rejected(self):
+        for args in ({"from_now": True, "after_message_id": "a1"}, {"from_now": 1},
+                     {"from_now": False}, {"from_now": "yes"}, {"arrival_order": True},
+                     {"arrival_order": False, "after_message_id": "a1"}, {"after_message_id": None},
+                     {"from_now": True, "extra": 1}):
+            with self.assertRaisesRegex(Problem, "^invalid_arguments$"):
+                self.call("await_reply", {"chat_id": CHAT, **args})
+        self.reader.anchor.assert_not_called()

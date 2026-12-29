@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 from itertools import islice
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -49,16 +50,23 @@ _CHATS = """
     FROM chats c LEFT JOIN contacts p ON c.jid=p.jid
     WHERE c.kind IN ('dm','group') ORDER BY c.last_message_ts DESC, c.jid
 """
-_MESSAGES = """
-    SELECT rowid,chat_jid,msg_id,ts,from_me,sender_name,sender_jid,
-           COALESCE(NULLIF(text,''),NULLIF(media_caption,''),display_text,'') AS body,
-           media_type,filename,mime_type,file_length
+_ELIGIBLE = """
     FROM messages
     WHERE deleted_at IS NULL AND revoked=0 AND deleted_for_me=0 AND payload_purged_at IS NULL
       AND COALESCE(reaction_to_id,'')='' AND ts BETWEEN 1 AND 253402300799 AND from_me IN (0,1)
       AND (COALESCE(media_type,'')<>'' OR COALESCE(text,'')<>''
            OR COALESCE(display_text,'') NOT IN ('','(message)'))
 """
+_ANCHORS = "SELECT rowid,msg_id,ts,from_me " + _ELIGIBLE
+_MESSAGES = """
+    SELECT rowid,chat_jid,msg_id,ts,from_me,sender_name,sender_jid,
+           COALESCE(NULLIF(text,''),NULLIF(media_caption,''),display_text,'') AS body,
+           media_type,filename,mime_type,file_length
+""" + _ELIGIBLE
+# Allow for the envelope, authenticated encryption and Base64 expansion
+# under the relay's 64 KiB background-result limit.
+_REPLY_PAGE_BYTES = 36 * 1024
+_MAX_CURSOR = 2**53 - 1
 _MEMBERS = """
     SELECT p.user_jid FROM group_participants p JOIN groups g ON g.jid=p.group_jid
     WHERE p.group_jid=? AND g.left_at IS NULL ORDER BY p.user_jid
@@ -334,34 +342,76 @@ class Reader:
             jid = _select(db, {"chat_id": chat_id})["jid"]
             return {"jid": jid, **_media(_one(db, jid, message_id))}
 
-    def anchor(self, chat_id, after_message_id=None):
+    def anchor(self, chat_id, after_message_id=None, *, from_now=False, arrival_order=False):
+        if (type(from_now) is not bool or type(arrival_order) is not bool
+                or from_now and (after_message_id is not None or arrival_order)
+                or arrival_order and after_message_id is None):
+            raise Problem("invalid_arguments")
         with self._snapshot() as db:
             jid = _select(db, {"chat_id": chat_id})["jid"]
-            if after_message_id is not None:
-                row = _one(db, jid, after_message_id)
-            else:
-                row = db.execute(_MESSAGES + " AND chat_jid=? AND from_me=1 ORDER BY ts DESC,rowid DESC LIMIT 1",
+            if from_now:
+                # Pin the latest arrival from either side. Never send this
+                # message's content or poll again from the latest row.
+                row = db.execute(_ANCHORS + " AND chat_jid=? ORDER BY rowid DESC LIMIT 1",
                                  (jid,)).fetchone()
-            if not row or not row["from_me"] or not _ID.fullmatch(row["msg_id"]):
+                if not row:
+                    raise Problem("anchor_not_found")
+            elif after_message_id is not None:
+                if type(after_message_id) is not str or not _ID.fullmatch(after_message_id):
+                    raise Problem("invalid_message_id")
+                row = db.execute(_ANCHORS + " AND chat_jid=? AND msg_id=?",
+                                 (jid, after_message_id)).fetchone()
+                if not row:
+                    raise Problem("message_not_found")
+            else:
+                row = db.execute(_ANCHORS + " AND chat_jid=? AND from_me=1 ORDER BY ts DESC,rowid DESC LIMIT 1",
+                                 (jid,)).fetchone()
+            if not row or not from_now and not row["from_me"]:
                 raise Problem("outgoing_message_required")
-            return dict(chat_id=chat_id, after_message_id=row["msg_id"], cursor=row["rowid"])
+            if (type(row["msg_id"]) is not str or not _ID.fullmatch(row["msg_id"])
+                    or not 1 <= row["rowid"] <= _MAX_CURSOR):
+                raise Problem("invalid_anchor")
+            result = dict(chat_id=chat_id, after_message_id=row["msg_id"], cursor=row["rowid"])
+            if from_now or arrival_order:
+                result["from_now"] = True
+            return result
 
     def replies(self, anchor):
+        cursor = anchor["cursor"]
+        if (type(cursor) is not int or not 1 <= cursor <= _MAX_CURSOR
+                or "from_now" in anchor and anchor["from_now"] is not True):
+            raise Problem("invalid_anchor")
         with self._snapshot() as db:
             chat = _select(db, {"chat_id": anchor["chat_id"]})
-            start = _one(db, chat["jid"], anchor["after_message_id"])
-            cursor = anchor["cursor"]
-            if not start["from_me"] or type(cursor) is not int or cursor < start["rowid"]:
-                raise Problem("invalid_anchor")
-            # Row order catches delayed arrivals. Older history backfilled after the send is excluded.
-            rows = db.execute(_MESSAGES + " AND chat_jid=? AND from_me=0 AND rowid>? AND ts>=? ORDER BY rowid",
-                              (chat["jid"], cursor, start["ts"]))
+            sql = _MESSAGES + " AND chat_jid=? AND from_me=0 AND rowid>?"
+            params = [chat["jid"], cursor]
+            if anchor.get("from_now"):
+                # Inbox authenticates the original chat and message binding.
+                # A disappearing anchor must not strand future arrivals.
+                start = db.execute("SELECT rowid FROM messages WHERE chat_jid=? AND msg_id=?",
+                                   (chat["jid"], anchor["after_message_id"])).fetchone()
+                if start and cursor < start["rowid"]:
+                    raise Problem("invalid_anchor")
+            else:
+                # Legacy watches suppress historical backfills before the send.
+                start = _one(db, chat["jid"], anchor["after_message_id"])
+                if not start["from_me"] or cursor < start["rowid"]:
+                    raise Problem("invalid_anchor")
+                sql += " AND ts>=?"
+                params.append(start["ts"])
+            rows = db.execute(sql + " ORDER BY rowid", params)
             result = []
+            remaining = _REPLY_PAGE_BYTES
             for row in rows:
-                if not _ID.fullmatch(row["msg_id"]):
+                if type(row["msg_id"]) is not str or not _ID.fullmatch(row["msg_id"]):
                     continue
-                if len(result) == 20:
+                if row["rowid"] > _MAX_CURSOR:
+                    raise Problem("invalid_anchor")
+                message = _message(chat, row)
+                remaining -= len(json.dumps(message, ensure_ascii=False).encode("utf-8")) + 2
+                if len(result) == 20 or remaining < 0:
+                    # Return only the cursor of the last message on this page.
                     return dict(messages=result, cursor=cursor, truncated=True)
-                result.append(_message(chat, row))
+                result.append(message)
                 cursor = row["rowid"]
             return dict(messages=result, cursor=cursor, truncated=False)

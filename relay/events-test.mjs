@@ -74,7 +74,9 @@ function verify(request, id, ...secrets) {
   assert.equal(h['webhook-signature'], actual.join(' '))
 }
 
-const schema = (await rpc('list')).result.events[0]
+const schemas = (await rpc('list')).result.events
+assert.deepEqual(schemas.map(s => s.name).sort(), ['conversation.reply', 'reply.received'])
+const schema = schemas.find(s => s.name === params.name)
 assert.deepEqual(schema.delivery, ['webhook'])
 assert.equal(schema.name, params.name)
 assert.deepEqual(schema.inputSchema, schema.payloadSchema)
@@ -125,7 +127,10 @@ const next = { ...delivery, secret: secret() }
 assert.equal((await subscribe({ delivery: next, ttlMs: null })).result.id, id)
 assert.equal(rows().length, 1)
 assert.equal(sent.length, count)
-t += 2000
+// A single reply should wake the subscriber without a coalescing delay.
+t += 1000
+watch.first_received_at = t
+watch.messages[0].timestamp = new Date(t).toISOString()
 watch.status = 'received'
 mode = 503
 await Promise.all([processOne(), processOne()])
