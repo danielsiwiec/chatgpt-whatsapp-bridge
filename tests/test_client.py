@@ -131,7 +131,7 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(request["kind"], "file")
             self.assertEqual(request["filename"], "document.txt")
             self.assertEqual(request["mime"], "text/plain")
-            self.assertEqual(request["max_size_bytes"], 512 * 1024)
+            self.assertEqual(request["max_size_bytes"], 2 * 1024 * 1024)
             path = Path(request["file"])
             self.assertTrue(path.is_relative_to(self.root / "transfers"))
             self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
@@ -155,14 +155,14 @@ class ClientTest(unittest.TestCase):
                 self.assertIn("--read-only", command)
                 self.assertIn("download", command)
                 self.assertNotIn("--retry-on-phone", command)
-                self.assertEqual(command[command.index("--max-size-mb") + 1], "1")
+                self.assertEqual(command[command.index("--max-size-mb") + 1], "2")
                 output = Path(command[command.index("--output") + 1])
                 self.assertTrue(output.is_relative_to(self.root / "transfers"))
                 if case == "symlink":
                     output.symlink_to("missing")
                 else:
                     output.write_bytes(b"data")
-                size = {"wrong_size": 5, "too_large": 524289}.get(case, 4)
+                size = {"wrong_size": 5, "too_large": 2097153}.get(case, 4)
                 return response({"id": "wrong" if case == "wrong_id" else "abc", "chat": PEER,
                                  "bytes": size, "downloaded": True, "read_only": case != "writable",
                                  "recorded": False, "path": str(output)})

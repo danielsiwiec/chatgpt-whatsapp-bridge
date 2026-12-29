@@ -16,7 +16,10 @@ _READS = {"recent_messages", "unread_messages", "search_whatsapp",
           "conversation_history", "find_conversations"}
 _PREPARE = {"prepare_whatsapp", "prepare_attachment"}
 _SEND = {"send_whatsapp", "send_attachment"}
-_FILE_LIMIT = 512 * 1024
+_FILE_LIMIT = 2 * 1024 * 1024
+# Keep individual jobs within the existing signed transport's framing limit.
+_FILE_PART = 768 * 1024
+_TRANSFER_SECONDS = 60
 _DRAFT_SECONDS = 180
 _JID = re.compile(r"@(?:s\.whatsapp\.net|lid|g\.us|broadcast|newsletter|c\.us)\b", re.I)
 _PERSON = re.compile(r"[0-9]{1,20}@(?:s\.whatsapp\.net|lid)")
@@ -77,15 +80,21 @@ def _check_content(data, kind):
                  "unsupported_attachment")
 
 
-def _decode_file(name, encoded):
-    kind = _file_type(name)
+def _decode_base64(encoded, limit):
     _require(type(encoded) is str)
-    _require(len(encoded) <= 4 * ((_FILE_LIMIT + 2) // 3), "attachment_too_large")
+    _require(len(encoded) <= 4 * ((limit + 2) // 3), "attachment_too_large")
     try:
         data = base64.b64decode(encoded, validate=True)
     except ValueError:
         raise Problem("invalid_arguments") from None
     _require(base64.b64encode(data).decode("ascii") == encoded)
+    _require(len(data) <= limit, "attachment_too_large")
+    return data
+
+
+def _decode_file(name, encoded):
+    kind = _file_type(name)
+    data = _decode_base64(encoded, _FILE_LIMIT)
     _check_content(data, kind)
     return data
 
@@ -124,6 +133,14 @@ class _Draft:
     expires: float
 
 
+@dataclass(repr=False)
+class _Transfer:
+    fields: dict
+    content: bytes
+    offset: int
+    expires: float
+
+
 class Inbox:
     def __init__(self, reader, client, allow_send=False):
         self.reader = reader
@@ -131,6 +148,7 @@ class Inbox:
         self.allow_send = allow_send is True
         self._bound = None
         self._draft = None
+        self._upload = self._download_cache = None
         self._lock = threading.Lock()
 
     def _identity(self):
@@ -142,6 +160,7 @@ class Inbox:
             self._bound = account
         if account != self._bound:
             self._draft = None
+            self._upload = self._download_cache = None
             raise Problem("account_changed")
         return hashlib.sha256(b"whatsapp/watch/account/v1\0" + account.encode()).hexdigest()
 
@@ -172,8 +191,13 @@ class Inbox:
         # Serialize consumption and revalidation even when two callers race.
         _require(type(op) is str and type(args) is dict)
         with self._lock:
-            if self._draft and self._draft.expires <= time.monotonic():
+            now = time.monotonic()
+            if self._draft and self._draft.expires <= now:
                 self._draft = None
+            if self._upload and self._upload.expires <= now:
+                self._upload = None
+            if self._download_cache and self._download_cache.expires <= now:
+                self._download_cache = None
             if op == "connection_status":
                 _require(not args)
                 return self._status()
@@ -182,6 +206,8 @@ class Inbox:
                 if op in _SEND:
                     return self._submit(op, args)
                 self._draft = None
+                if op != "prepare_attachment" or "transfer_id" not in args:
+                    self._upload = None
             tag = self._identity()
             self.reader.check()
             if op in _READS:
@@ -206,6 +232,8 @@ class Inbox:
                 result = self.reader.replies({k: v for k, v in args.items() if k != "account_tag"})
             elif op == "read_attachment":
                 result = self._download(args)
+            elif op == "prepare_attachment" and "transfer_id" in args:
+                result = self._upload_chunk(args)
             elif op in _PREPARE:
                 return self._prepare(op, args)
             else:
@@ -225,13 +253,44 @@ class Inbox:
         return _Destination(route["chat_id"], jid, route["name"], members,
                             not members and route.get("saved_contact") is True)
 
-    def _prepare(self, op, args):
+    def _upload_chunk(self, args):
+        # The in-progress file cannot be sent. Only a complete transfer with
+        # the expected digest can produce a reviewed, one-use draft.
+        fields = {"filename", "transfer_id", "size", "sha256", "offset", "data"}
+        _require(set(args) in (fields | {"contact"}, fields | {"chat_id"}))
+        _file_type(args["filename"])
+        key, size, offset, digest = (args[k] for k in ("transfer_id", "size", "offset", "sha256"))
+        _require(type(key) is str and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", key)
+                 and type(digest) is str and re.fullmatch(r"[a-f0-9]{64}", digest)
+                 and type(size) is int and _FILE_PART < size <= _FILE_LIMIT
+                 and type(offset) is int and 0 <= offset < size)
+        data = _decode_base64(args["data"], _FILE_PART)
+        _require(len(data) == min(_FILE_PART, size - offset))
+        binding = {k: v for k, v in args.items() if k not in {"offset", "data"}}
+        if offset == 0:
+            self._upload = _Transfer(binding, b"", 0, time.monotonic() + _TRANSFER_SECONDS)
+        transfer = self._upload
+        _require(transfer and transfer.offset == offset and binding == transfer.fields, "invalid_transfer")
+        transfer.content += data
+        transfer.offset += len(data)
+        if transfer.offset < size:
+            return {"transfer_id": key, "offset": transfer.offset}
+        self._upload = None
+        _require(hashlib.sha256(transfer.content).hexdigest() == digest, "invalid_transfer")
+        final = {k: v for k, v in args.items() if k not in {"offset", "transfer_id", "size", "sha256"}}
+        return self._prepare("prepare_attachment", final, assembled=transfer.content)
+
+    def _prepare(self, op, args, *, assembled=None):
         file = op == "prepare_attachment"
         fields = {"filename", "data"} if file else {"text"}
         _require(set(args) in (fields | {"contact"}, fields | {"chat_id"}))
         selector = {k: v for k, v in args.items() if k not in fields}
         if file:
-            data = _decode_file(args["filename"], args["data"])
+            if assembled is None:
+                data = _decode_file(args["filename"], args["data"])
+            else:
+                data = assembled
+                _check_content(data, _file_type(args["filename"]))
             reviewed = {"filename": args["filename"], "sha256": hashlib.sha256(data).hexdigest()}
         else:
             _require(_displayable(args["text"], 1500, multiline=True))
@@ -272,7 +331,15 @@ class Inbox:
         return result
 
     def _download(self, args):
+        if "transfer_id" in args:
+            _require(set(args) == {"chat_id", "message_id", "transfer_id", "offset"})
+            state = self._download_cache
+            _require(state and type(args["offset"]) is int and state.offset == args["offset"]
+                     and all(state.fields[k] == args[k] for k in ("chat_id", "message_id", "transfer_id")),
+                     "invalid_transfer")
+            return self._download_part(state)
         _require(set(args) == {"chat_id", "message_id"})
+        self._download_cache = None
         meta = self.reader.attachment(args["chat_id"], args["message_id"])
         name, size = meta["filename"], meta["size"]
         kind = _file_type(name)
@@ -283,5 +350,19 @@ class Inbox:
         data = self.client.download(meta["jid"], args["message_id"])
         _check_content(data, kind)
         _require(len(data) == size, "attachment_unavailable")
-        return {"filename": name, "mime_type": kind[0], "size": size,
-                "data": base64.b64encode(data).decode("ascii")}
+        info = {"filename": name, "mime_type": kind[0], "size": size}
+        if size <= _FILE_PART:
+            return {**info, "data": base64.b64encode(data).decode("ascii")}
+        # One authenticated download. Reuse bytes only for this chat, message
+        # and transfer while receiving strictly sequential requests.
+        metadata = {**args, **info, "transfer_id": str(uuid.uuid4()), "sha256": hashlib.sha256(data).hexdigest()}
+        self._download_cache = _Transfer(metadata, data, 0, time.monotonic() + _TRANSFER_SECONDS)
+        return self._download_part(self._download_cache)
+
+    def _download_part(self, state):
+        offset = state.offset
+        part = state.content[offset:offset + _FILE_PART]
+        state.offset += len(part)
+        if state.offset == len(state.content):
+            self._download_cache = None
+        return {**state.fields, "offset": offset, "data": base64.b64encode(part).decode("ascii")}

@@ -3,13 +3,15 @@ import assert from 'node:assert/strict'
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
-import installed, { createRelay } from './worker/index.js'
+import { createRelay } from './worker/index.js'
+const installed = createRelay({legacyApi:true})
 
 const sql = new DatabaseSync(':memory:')
 sql.exec(readFileSync(new URL('drizzle/0000_bridge.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0001_watches.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0002_registration.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0003_conversations.sql', import.meta.url), 'utf8'))
+sql.exec(readFileSync(new URL('drizzle/0004_unified.sql', import.meta.url), 'utf8'))
 const mailbox = () => sql.prepare('SELECT * FROM bridge_mailbox').get()
 const owner = 'fixture-owner-091'
 const device = randomUUID()
@@ -33,7 +35,7 @@ const sending = { BRIDGE_ALLOW_SEND: '1' }
 const who = { owner, device }
 let time = 1800000000000
 let asleep, failure
-const worker = createRelay({
+const worker = createRelay({legacyApi:true,
   now: () => time,
   async sleep(ms) {
     time += ms
@@ -169,7 +171,7 @@ const ticket = {chat_id:id,after_message_id:'out1',cursor:7,account_tag:'1'.repe
 assert.equal((await request('/',undefined,owner)).status,200)
 await check(request('/',undefined,'other'),403)
 await check(request('/mcp',undefined,owner),405)
-assert.equal((await rpc('initialize',{})).serverInfo.version,'1.2.0')
+assert.equal((await rpc('initialize',{})).serverInfo.version,'2.0.0')
 assert.equal((await rpc('tools/list',{})).tools.length,14)
 const published = (await rpc('tools/list',{},'',sending)).tools
 assert.equal(published.length,19)

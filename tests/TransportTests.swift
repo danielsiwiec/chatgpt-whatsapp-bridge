@@ -87,7 +87,7 @@ struct TransportTests {
         reject {
             try endpoint.answer(packet("send_sms", [:]), challenge: challenge, now: { clock }, backend: blocked)
         }
-        let file = Data(repeating: 0xff, count: 512 * 1024).base64EncodedString()
+        let file = Data(repeating: 0xff, count: 768 * 1024).base64EncodedString()
         let upload = try packet("prepare_attachment", ["data": file])
         let failed = try endpoint.answer(upload, challenge: challenge, now: { clock }) { request, _ in
             precondition((request["args"] as? Object)?["data"] as? String == file)

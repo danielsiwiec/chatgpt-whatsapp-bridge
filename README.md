@@ -14,11 +14,11 @@ This is an independent project. It uses [wacli](https://github.com/openclaw/wacl
 | “Show my last five messages with Gary.” | Opens a unique direct chat and returns both sides in order. |
 | “Which WhatsApp chats are unread?” | Shows local unread badges and recent previews. |
 | “Find the message about the train tickets.” | Searches synced messages for the requested text. |
-| “Open the PDF from that message.” | Retrieves one supported attachment by chat and message ID. |
+| “Open the PDF from that message.” | Retrieves one supported attachment by message and attachment ID. |
 | “Draft a reply to Gary saying I’ll be there at six.” | Prepares an unsent draft if sending is enabled. |
-| “Watch that chat for a reply for five minutes.” | Starts a temporary watch you can check or cancel. |
+| “Watch that chat for a reply for five minutes.” | Starts a one-shot subscription you can check or cancel. |
 
-A first name or word prefix can identify a direct chat. For example, “Gar” can resolve to “Gary Miller”. Multiple matches produce masked choices, so you can pick the person before opening a conversation or drafting a reply. Group chats require an explicit conversation ID.
+The [tool guide](docs/tools.md) covers 11 operations when sending is enabled. Use `list_conversations` for inbox previews, name lookup and unread activity. Use `get_messages` for recent messages, history, search and pagination. A first name or word prefix can select one direct chat. When there are several matches, choose from the masked candidates before reading or drafting. Results are native JSON in `structuredContent.data`.
 
 ## How it works
 
@@ -36,9 +36,11 @@ The Mac makes outbound requests and needs no inbound port. The relay runs in a p
 
 ## Live conversations
 
-Ask ChatGPT to follow a specific chat until you say stop. A [conversation subscription](docs/tools.md#monitoring-an-ongoing-conversation) keeps collecting incoming messages across sends. The relay stores encrypted batches until ChatGPT acknowledges them or you cancel. Short, one-off watches are still available.
+Ask “Follow this conversation about my booking for 30 minutes. Alert me to each reply and ask me before sending anything.” A [conversation subscription](docs/tools.md#monitoring-an-ongoing-conversation) keeps a single position in the chat across sends. Use `mode: "once"` for one batch. Persistent monitoring continues until cancelled, even after live priority ends.
 
-Live support prioritizes that chat for 30 minutes and targets detection within three seconds. Automatic notifications require a ChatGPT event task for `conversation.reply`. Task scheduling and device sync can add delay. You can check pending replies even if a notification fails.
+ChatGPT can register `reply.received` directly with the chat ID and transport. If the host accepts only a watch ID, use the stable event filter returned by `subscribe`. The host must supply the callback. Handle pending messages in order and acknowledge each batch after processing it. On request, stop collection and clear queued copies with `unsubscribe`.
+
+Live support prioritizes a chat for 30 minutes and targets detection within three seconds. A running client can wait 15–30 seconds for a fallback check. [Latency diagnostics](docs/tools.md#live-support-and-timing) include per-stage p50 and p95 values. Phone arrival time is unavailable. Device sync and ChatGPT task scheduling can delay responses.
 
 ## Get started
 
@@ -54,9 +56,11 @@ Follow the [setup guide](docs/setup.md) to publish a private relay, enroll the M
 
 ## Optional sending
 
-Sending is off by default. Both the relay and the Mac must opt in. ChatGPT should show the resolved recipient and full message or file details and wait for explicit approval. Unsaved profile names carry a warning and a masked destination hint. The Mac checks the reviewed draft, destination, account and synced group membership again before one submission attempt. Drafts expire after three minutes.
+Sending is off by default. Enable it on both the Mac and relay. Use `prepare_message` with an explicit transport, one destination and either text or a selected ChatGPT upload. Confirm the resolved recipients and complete message or file details, then wait for explicit approval. Monitor only the conversation and time window the user requests. Monitoring alone never authorizes sending.
 
-The bridge cannot verify what a person saw or said in ChatGPT. For a fast [submission receipt](docs/tools.md#submission-receipts), set `async_receipt: true` when sending text or a file. Use `check_whatsapp_send` to retrieve the outcome and message ID. Submission does not establish delivery. Check WhatsApp before taking further action on an uncertain result.
+Confirm unsaved profile warnings and masked destination hints. Groups require a selected chat ID. Review the group name and member count. The Mac rechecks the account, destination and synced roster. [Attachments](docs/tools.md#attachments) support PDF, JPEG, PNG and plain text up to 2 MiB.
+
+The immutable draft expires after three minutes. Call `send_message` with only its `draft_id`. Use `get_send_status` with that ID as `correlation_id` to [check the asynchronous receipt](docs/tools.md#submission-receipts). A queued job does not prove delivery. Never retry an uncertain send automatically. The bridge cannot verify what the person saw or approved in ChatGPT. Leave sending disabled if you need an independent approval step.
 
 ## Source map
 

@@ -1,11 +1,11 @@
 {
   "name": "chatgpt-whatsapp-relay",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=24" },
   "scripts": {
-    "test": "node test.mjs && node events-test.mjs && node stream-test.mjs && node wa-receipts-test.mjs && node scripts/build.mjs --check",
+    "test": "node test.mjs && node events-test.mjs && node stream-test.mjs && node v2-reads-test.mjs && node v2-sends-test.mjs && node v2-test.mjs && node wa-file-test.mjs && node wa-receipts-test.mjs && node scripts/build.mjs --check",
     "build": "node scripts/build.mjs"
   }
 }

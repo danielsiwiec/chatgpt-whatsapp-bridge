@@ -217,21 +217,24 @@ def _list_chats(db, op, args, limit):
     if not unread and not query.strip():
         raise Problem("invalid_query")
     terms = query.split()
-    result = []
+    result, truncated = [], False
     for chat in _chats(db):
         if unread and not (chat["unread"] or chat["unread_count"]):
             continue
         if query and not _matches(chat, terms) and query not in chat["jid"].split("@")[0]:
             continue
+        if len(result) == limit:
+            truncated = True
+            break
         item = _conversation(chat)
         if unread:
             row = db.execute(_MESSAGES + " AND chat_jid=? ORDER BY ts DESC,rowid DESC LIMIT 1", (chat["jid"],)).fetchone()
             if row and _ID.fullmatch(row["msg_id"]):
                 item["preview"] = _message(chat, row, preview=True)
         result.append(item)
-        if len(result) == limit:
-            break
     output = {"conversations": result}
+    if truncated:
+        output["truncated"] = True
     if unread:
         output["unread_scope"] = "Local chat badges only. The latest preview may already be read."
     return output
@@ -263,11 +266,11 @@ def _list_messages(db, op, args, limit):
     chats = {chat["jid"]: chat} if chat else {c["jid"]: c for c in _chats(db)}
     result, seen = [], set()
     scan_limit = 2000 if query else 10000
-    truncated = False
+    scan_exhausted = truncated = False
     rows = db.execute(sql + " ORDER BY ts DESC,rowid DESC LIMIT ?", [*params, scan_limit + 1])
     for index, row in enumerate(rows):
         if index == scan_limit:
-            truncated = True
+            scan_exhausted = True
             break
         jid = row["chat_jid"]
         if jid not in chats or jid in seen or not _ID.fullmatch(row["msg_id"]):
@@ -275,15 +278,17 @@ def _list_messages(db, op, args, limit):
         item = _message(chats[jid], row, preview=view == "conversations")
         if query and query not in _fold(item["text"]):
             continue
+        if len(result) == limit:
+            truncated = True
+            break
         if view == "conversations":
             seen.add(jid)
             item = {**_conversation(chats[jid]), "preview": item}
         result.append(item)
-        if len(result) == limit:
-            break
     if chat and view == "messages" and not query:
         result.reverse()
-    return {view: result, **({"scan_limit_reached": True} if truncated else {})}
+    return {view: result, **({"truncated": True} if truncated else {}),
+            **({"scan_limit_reached": True} if scan_exhausted else {})}
 
 
 class Reader:

@@ -15,25 +15,25 @@ Keep the Site service credential and device key out of prompts, command argument
 
 The Swift helper makes outbound HTTPS requests to the enrolled origin and rejects redirects. The Mac and relay exchange authenticated encrypted packets. The Worker decrypts requests and responses while processing them. The relay's D1 database holds one short-lived encrypted foreground job or result, with routing and timing metadata. Cleanup after an interruption can require further activity.
 
-Watch selectors, reply batches and subscription details are encrypted in D1. Identifiers, scheduling metadata and registration outcomes can be stored separately. Watch data expires ten minutes after the watch deadline. Subsequent activity removes expired rows. Signed notification callbacks use approved HTTPS destinations and carry the watch ID. The owner must request the actual results.
+## Conversation monitoring
 
-## Persistent conversation monitoring
+The relay encrypts the selected chat, callback details and pending batches. It retains opaque deduplication keys for observed messages for the lifetime of the queue. Opaque identifiers, observation keys, cursor and scheduling details, stage timestamps and outcome codes can reveal activity patterns. Signed `reply.received` callbacks use verified HTTPS destinations and an opaque `watch_id`. Fetching the pending batch through the owner’s tools brings its contents into ChatGPT. A callback never authorizes a send.
 
-With `subscribe_conversation`, the Mac keeps checking the selected chat even after live priority ends or the notification task expires. The relay encrypts the selector, callback details and pending message batches in D1. Opaque identifiers, timings, queue state and outcome codes remain visible. These can reveal patterns of activity. Signed `conversation.reply` events carry opaque subscription and batch identifiers and a detection time. Fetching replies through the owner’s tools brings the messages into ChatGPT.
+**Persistent monitoring continues after live priority ends.** The relay holds up to 64 pending batches per subscription. At capacity it pauses collection. Acknowledging a batch clears its encrypted message payload. Cursor and timing records remain for up to 24 hours for acknowledgement retries and latency reporting, with cleanup on later activity. A one-shot subscription stops after one batch or timeout. Its remaining data expires after 24 hours unless removed sooner.
 
-**Unacknowledged batches have no time-based expiry.** The relay holds up to 64 batches per subscription and then pauses collection. Acknowledging a batch clears its encrypted message payload. Timing and cursor records remain for repeat acknowledgements for up to 24 hours, with cleanup on later activity.
-
-Use `unsubscribe_conversation` to end monitoring and discard queued copies. Removing a callback, pausing the Mac or deleting a ChatGPT task alone leaves the queue in place. Cancellation leaves the original messages and any prior ChatGPT results intact. Backups may retain earlier data.
+Removing a callback from a tool-created subscription leaves collection active. Removing the sole callback from a monitor created by event registration stops collection and allows 24 hours to drain replies. Use `unsubscribe` to discard the queue and stop monitoring explicitly. Remove the notification task separately. Stopping the Mac, deleting a task or revoking a token does not guarantee erasure. Source messages, prior ChatGPT results and backups can remain.
 
 ## Files and optional sending
 
-Requested files may contain sensitive or malicious content. The bridge checks the size and allowed type. It does not scan for malware. The client can receive a chat and message ID in local process arguments for a requested download. Transfers use temporary private directories. Interrupted transfers can leave files on disk.
+Requested files may contain sensitive or malicious content. The bridge checks the 2 MiB limit and allowed type. Larger files travel in bounded encrypted chunks. The relay accepts selected ChatGPT upload references and excludes local paths from the tool interface. It does not scan for malware. The client can receive a chat and message ID in local process arguments for a requested download. Transfers use temporary private directories. Interrupted transfers can leave files on disk.
 
 The relay and Mac must both opt in to sends. The local agent stores one short-lived draft in memory and consumes it before attempting submission. It rechecks the account, destination, draft contents and synced group membership. Group membership can change after the last sync. A WhatsApp profile name can be misleading. Verify unrecognized destinations in WhatsApp.
 
-For both immediate and asynchronous submissions, the relay keeps an encrypted receipt for 15 minutes. It contains the draft and chat IDs, status, timings, and any message ID or failure reason. The receipt excludes message text, file names and file contents. Cleanup of expired records can require later activity. The read-only `check_whatsapp_send` tool never resubmits the draft.
+`prepare_message` creates a single, immutable draft for up to three minutes. The Mac keeps a local draft. The private relay stores an encrypted copy of the device submission fields, including the exact destination and text or file metadata, under an opaque key in `message_drafts`. A new preparation replaces the pending draft. The caller supplies only `draft_id` to `send_message`. Admission replaces the encrypted draft with a receipt and queues the device job in one transaction. The separate encrypted foreground job contains the routing and submission details until claimed or expired.
 
-Conversational approval is handled by ChatGPT. The bridge cannot establish whether a person saw or approved the draft. Leave sending disabled if you require independent approval. A timeout can occur after submission. Never retry automatically.
+The relay keeps encrypted receipts for up to 15 minutes after admission. They include correlation, status and timing information and may contain message and chat identifiers. They omit the outgoing text and file content. Retrieve status using `get_send_status` and the draft ID. A timeout can occur after submission. Never retry an uncertain send automatically. A `reply_cursor` links the response timing to a pending batch. It grants no permission to send.
+
+Authorize only the identified chat, transport, purpose and time window. Review each exact draft and obtain explicit approval. The app cannot prove that ChatGPT displayed a draft or received consent. Leave sending disabled if you require independent human approval.
 
 ## Revoking access
 

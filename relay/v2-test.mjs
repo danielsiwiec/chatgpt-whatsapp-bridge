@@ -1,0 +1,382 @@
+// Node 24. Exercise the real MCP and encrypted device routes, with disposable
+// credentials, a synthetic Mac, in-memory migrations and no external requests.
+import assert from 'node:assert/strict'
+import { createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { runInNewContext } from 'node:vm'
+
+const root = process.argv[2] || import.meta.dirname
+const read = name => readFileSync(join(root, name), 'utf8')
+const source = read('worker/index.js')
+  .replace('export function createRelay', 'function createRelay')
+  .replace('export default createRelay()', '')
+const whatsapp = source.includes('send_whatsapp')
+const sql = new DatabaseSync(':memory:')
+sql.exec('PRAGMA foreign_keys=ON')
+for (const name of readdirSync(join(root, 'drizzle')).filter(f => f.endsWith('.sql')).sort())
+  sql.exec(read('drizzle/' + name))
+const prefix = 'bridge'
+const DB = {
+  prepare(query) {
+    const stmt = sql.prepare(query)
+    const bind = (...values) => ({
+      first: () => stmt.get(...values) ?? null,
+      all: () => ({ results: stmt.all(...values) }),
+      run: () => ({ meta: stmt.run(...values) }),
+    })
+    return { bind, ...bind() }
+  },
+  batch(statements) {
+    sql.exec('BEGIN')
+    try {
+      const results = statements.map(s => s.run())
+      sql.exec('COMMIT')
+      return results
+    } catch (err) {
+      sql.exec('ROLLBACK')
+      throw err
+    }
+  },
+}
+const owner = 'fixture-owner', device = randomUUID()
+const credentials = JSON.stringify({ device, key: randomBytes(32).toString('base64') })
+const env = { DB, BRIDGE_OWNER: owner, BRIDGE_DEVICE: credentials, ...(whatsapp && { BRIDGE_EMAIL: 'owner@example.invalid' }) }
+env.BRIDGE_ALLOW_SEND='1'
+if (!whatsapp) env.BRIDGE_ALLOW_SMS='1'
+const live = whatsapp ? { chat_id: 'wa_fixture' } : { chat_id: 7, service: 'sms' }
+const background = whatsapp ? { chat_id: 'wa_background' } : { chat_id: 7, service: 'imessage' }
+const anchor = whatsapp ? { after_message_id: 'message.100' } : { after_id: 100 }
+const account_tag = randomBytes(32).toString('hex')
+const events = [], tasks = []
+const ctx = { waitUntil: p => tasks.push(p) }
+async function drain() {
+  while (tasks.length) await Promise.all(tasks.splice(0))
+}
+let t = 1800000000000, mode = 200, held, pin, duringWait
+const now = () => t
+async function fakeFetch(url, options) {
+  const event = JSON.parse(options.body)
+  events.push({ url, ...options, event })
+  if (held && event.eventId) {
+    held.started.resolve()
+    await held.release.promise
+  }
+  return Response.json({ challenge: event.challenge }, { status: mode })
+}
+function verify(request, receiver, id) {
+  const { headers, body } = request
+  assert.equal(request.url, receiver.url)
+  assert.equal(request.method, 'POST')
+  assert.equal(request.redirect, 'manual')
+  assert.equal(request.credentials, 'omit')
+  assert.equal(headers['X-MCP-Subscription-Id'], id)
+  const mac = createHmac('sha256', Buffer.from(receiver.secret.slice(6), 'base64'))
+    .update(headers['webhook-id'] + '.' + headers['webhook-timestamp'] + '.' + body)
+    .digest('base64')
+  assert.equal(headers['webhook-signature'], 'v1,' + mac)
+}
+function runtime() {
+  return runInNewContext(source + '\n;({createRelay,config,seal,open,dispatchConversation,apiPercentiles})', {
+    Request, Response, Headers, URL, TextEncoder, TextDecoder, AbortController,
+    crypto, btoa, atob, setTimeout, clearTimeout, fetch: fakeFetch,
+  })
+}
+let api = runtime(), relay = api.createRelay({ now, sleep })
+const c = await api.config(env)
+const post = (path, body, headers) => relay.fetch(
+  new Request('https://fixture.invalid' + path, { method: 'POST', body, headers }), env, ctx)
+const devicePost = async (kind, data) => post('/' + prefix + '/' + kind,
+  await api.seal(c.key, kind, { ...c.bind, ...data }))
+async function poll() {
+  const challenge = randomUUID()
+  const response = await devicePost('poll', { time: ++t, challenge })
+  assert.equal(response.status, 200, 'expected an encrypted device assignment')
+  const assignment = await api.open(c.key, 'assignment', await response.text())
+  assert.equal(assignment.challenge, challenge)
+  return api.open(c.key, 'job', assignment.packet)
+}
+const finish = async ({ ticket, deadline }, result) =>
+  (await devicePost('result', { ticket, deadline, ...result })).status
+// The first exchange pins an existing conversation using the regular mailbox.
+// Subsequent arrivals go through the independent stream collection queue.
+async function sleep(ms) {
+  t += ms
+  if (duringWait) {
+    const work = duringWait
+    duringWait = null
+    await work()
+  }
+  if (!pin || !sql.prepare("SELECT 1 FROM " + prefix + "_mailbox WHERE state='queued'").get()) return
+  const job = await poll()
+  const target = pin
+  pin = null
+  assert.equal(job.op, 'await_reply')
+  assert.deepEqual({ ...job.args }, {
+    ...target, ...(target === live ? { from_now: true } : { ...anchor, ...(whatsapp && { arrival_order: true }) }),
+    ...(!whatsapp && { wait_ms: 0 }),
+  })
+  const data = whatsapp
+    ? { ...target, ...anchor, account_tag, cursor: 100, from_now: true }
+    : { messages: [], truncated: false, anchor_id: 100 }
+  assert.equal(await finish(job, { data }), 204)
+}
+async function rpc(method, params = {}) {
+  const response = await post('/mcp', JSON.stringify({ jsonrpc: '2.0', id: 7, method, params }), {
+    'content-type': 'application/json', 'oai-authenticated-user-id': owner,
+    ...(whatsapp && { 'oai-authenticated-user-email': env.BRIDGE_EMAIL }),
+  })
+  assert.equal(response.status, 200, method)
+  return response.json()
+}
+const receiver = () => ({
+  mode: 'webhook', url: 'https://connectors.api.openai.com/webhook/mcp-events/' + randomUUID(),
+  secret: 'whsec_' + randomBytes(32).toString('base64'),
+})
+const stream = gen => sql.prepare('SELECT * FROM conversation_streams WHERE generation=?').get(gen)
+const batches = gen => sql.prepare('SELECT * FROM reply_batches WHERE generation=? ORDER BY seq').all(gen)
+const message = (id, age) => {
+  const text = 'private reply number ' + id, date = new Date(t - age).toISOString()
+  return whatsapp
+    ? { ...live, message_id: 'message.' + id, direction: 'received', timestamp: date, text }
+    : { ...live, id, from_me: false, sent_at: date, text }
+}
+async function collect(position) {
+  const job = await poll()
+  assert.equal(job.op, whatsapp ? 'poll_reply' : 'await_reply')
+  assert.deepEqual({ ...job.args }, whatsapp
+    ? { ...live, ...anchor, from_now: true, cursor: position, account_tag }
+    : { ...live, after_id: position, wait_ms: 0 })
+  return job
+}
+const page = (start, messages, truncated = false) => ({
+  data: { messages, truncated, ...(whatsapp ? { cursor: start + messages.length } : { anchor_id: start }) },
+})
+
+
+async function request(name,args={},error) {
+  const {result}=await rpc('tools/call',{name,arguments:args})
+  const out=result.structuredContent
+  assert.deepEqual(Object.keys(out).sort(),['source','transport','data','error','next_action','subscription'].sort())
+  assert.equal(result.isError,!!error,JSON.stringify(out))
+  assert.equal(out.error,error??null)
+  if (error) assert.ok(out.next_action)
+  else assert.deepEqual(result.content,[])
+  return out
+}
+const samples=Array.from({length:20},(_,i)=>({detected_at:t,send_submitted_at:t+(i+1)*10}))
+assert.deepEqual({...api.apiPercentiles(samples).detection_to_submission},{n:20,p50_ms:100,p95_ms:190})
+const catalog=(await rpc('tools/list')).result.tools
+const names=['list_conversations','get_messages','prepare_message','send_message','get_send_status','subscribe',
+  'unsubscribe','get_pending','acknowledge','read_attachment','connection_status']
+assert.deepEqual(catalog.map(t=>t.name),names)
+assert.ok(!JSON.stringify(catalog).includes('conversation.reply'))
+assert.deepEqual(Object.keys(catalog[3].inputSchema.properties),['draft_id'])
+await request('send_message',{draft_id:randomUUID(),text:'changed'},'invalid_arguments')
+await request('send_sms',{},'operation_disabled')
+await request('prepare_message',{text:'missing transport'},'invalid_arguments')
+const transport=whatsapp?'whatsapp':'sms'
+const target={chat_id:String(live.chat_id),transport}
+const name='reply.received'
+const eventsList=(await rpc('events/list')).result.events
+assert.deepEqual(eventsList.map(e=>e.name),[name])
+for (const field of ['chat_id','watch_id','transport']) assert.ok(eventsList[0].inputSchema.properties[field])
+const register=(delivery,filter,options={})=>rpc('events/subscribe',{name,arguments:filter,delivery,...options})
+const remove=(delivery,filter)=>rpc('events/unsubscribe',{name,arguments:filter,delivery:{mode:'webhook',url:delivery.url}})
+const direct={...target,live_support:true}
+const endpoint=receiver()
+mode=503
+const bad=await register(endpoint,direct)
+assert.equal(bad.error.code,-32015)
+assert.equal(bad.error.data.reason,'callback_5xx')
+assert.ok(bad.error.data.retryable && bad.error.data.next_action)
+await request('get_pending',target,'subscription_not_found')
+mode=200
+pin=live
+const registration=(await register(endpoint,direct)).result
+assert.ok(registration.id)
+assert.equal(pin,null)
+verify(events.at(-1),endpoint,registration.id)
+const n=events.length
+await register(endpoint,{...direct,live_support:false})
+assert.equal((await request('get_pending',{...target,status_only:true})).subscription.live_support,false)
+await register(endpoint,direct)
+const current=await request('subscribe',target)
+const gen=current.data.subscription_id
+const filter=current.data.event.arguments
+assert.deepEqual(current.data.event,{name,arguments:{watch_id:gen}})
+assert.equal(current.subscription.notifications,'active')
+assert.equal(current.subscription.live_support,true)
+assert.equal((await register(endpoint,filter)).result.id,registration.id)
+assert.equal((await register(endpoint,direct)).result.id,registration.id)
+assert.equal(events.length,n)
+const byID={subscription_id:gen}
+const pending=async opts=>(await request('get_pending',{...byID,...opts})).data
+const status=async()=>pending({status_only:true})
+const ack=async cursor=>(await request('acknowledge',{...byID,cursor})).data
+const start=t
+assert.deepEqual((await pending({wait_seconds:15})).messages,[])
+assert.equal(t-start,15000)
+const a=await collect(100)
+const page1=page(100,[message(101,5000)],true)
+held={started:Promise.withResolvers(),release:Promise.withResolvers()}
+assert.equal(await finish(a,page1),204)
+await held.started.promise
+const sent=events.at(-1)
+verify(sent,endpoint,registration.id)
+assert.equal(sent.event.name,name)
+assert.deepEqual(sent.event.data,{watch_id:gen})
+assert.equal(await finish(a,page1),409)
+assert.equal(await finish(await collect(101),page(101,[message(102,1000),message(103,60000)])),204)
+assert.equal(batches(gen).length,2)
+assert.equal(events.length,n+1)
+held.release.resolve()
+held=null
+await drain()
+const accepted=t
+const started=t+=137000
+t+=200
+const attempts=await Promise.all([0,1].map(()=>pending({event_cursor:sent.event.cursor,task_started_at:started})))
+assert.equal(attempts.filter(item=>item.already_claimed).length,1)
+const head=attempts.find(item=>!item.already_claimed)
+assert.equal(head.messages.length,1)
+assert.equal(head.more_pending,true)
+assert.equal(head.replayed,false)
+assert.equal(head.timing.acceptance_to_task_ms,137000)
+assert.equal(head.timing.first_read_at,t)
+assert.equal((await pending()).replayed,true)
+assert.equal((await status()).latency.stages.acceptance_to_task.p95_ms,137000)
+assert.equal((await status()).latency.stages.task_to_first_read.p50_ms,200)
+assert.equal((await status()).latency.stages.phone_ingress_to_detection.n,0)
+assert.equal((await status()).latency.stages.source_to_detection.p50_ms,1000)
+// Correlate a real MCP prepare → asynchronous ID-only send → device result
+// → receipt with the fetched batch. The synthetic device has no network.
+{
+  const wa = transport === 'whatsapp'
+  const draft_id = randomUUID(), text = 'Synthetic support answer', recipient = '+12025550123'
+  const target = wa ? {chat_id:live.chat_id} : {recipient}
+  const payload = {draft_id,...target,text}
+  const args = {transport,...target,text,reply_cursor:head.cursor}
+  duringWait = async () => {
+    const job = await poll()
+    assert.equal(job.op,wa ? 'prepare_whatsapp' : 'sms_draft')
+    assert.deepEqual({...job.args},{...target,text})
+    const data = {...payload,...(wa
+      ? {confirmation_name:'Alex',expires_in_seconds:180}
+      : {expires_at:t+180000})}
+    assert.equal(await finish(job,{data}),204)
+  }
+  const draft = await request('prepare_message',args)
+  assert.equal(draft.data.draft_id,draft_id)
+  assert.equal(draft.data.status,'draft')
+  await request('send_message',{draft_id,text:'Changed'},'invalid_arguments')
+  const queued = await request('send_message',{draft_id})
+  assert.equal(queued.data.status,'queued')
+  assert.equal(queued.data.correlation_id,draft_id)
+  assert.equal((await request('send_message',{draft_id})).data.status,'queued')
+  const sendJob = await poll()
+  assert.equal(sendJob.op,wa ? 'send_whatsapp' : 'submit_sms')
+  assert.deepEqual({...sendJob.args},payload)
+  const message_id = wa ? 'outgoing.701' : 701
+  const data = wa ? {draft_id,...target,status:'submitted',message_id} : {status:'sent',message_id}
+  assert.equal(await finish(sendJob,{data}),204)
+  const receipt = await request('get_send_status',{correlation_id:draft_id})
+  assert.equal(receipt.data.status,'sent')
+  assert.equal(receipt.data.message_id,String(message_id))
+  if (wa) assert.equal(receipt.data.evidence,'whatsapp_client_sent')
+  assert.equal(receipt.data.timing.send_status,'sent')
+  assert.equal(receipt.data.timing.send_submitted_at,queued.data.queued_at)
+  assert.ok(receipt.data.timing.send_confirmed_at>=receipt.data.timing.send_submitted_at)
+  assert.equal((await request('send_message',{draft_id})).data.status,'sent')
+}
+
+const stages=(await status()).latency.stages
+assert.equal(stages.submission_to_confirmation.n,1)
+assert.ok(stages.detection_to_submission.p95_ms>=137000)
+
+const pair=await Promise.all([ack(head.cursor),ack(head.cursor)])
+assert.deepEqual(pair.map(x=>x.repeated).sort(),[false,true])
+assert.ok(pair.every(x=>x.more_pending))
+await drain()
+assert.equal(events.length,n+2)
+assert.equal((await pending({event_cursor:head.cursor})).already_handled,true)
+assert.equal((await status()).timing.first_read_at,null)
+const tail=await pending()
+assert.deepEqual(tail.messages.map(x=>x.message_id),whatsapp?['message.102','message.103']:['102','103'])
+assert.equal((await ack(tail.cursor)).more_pending,false)
+assert.equal((await status()).pending,false)
+if (whatsapp) {
+  // A linked-device resync may reinsert a previous message with a new
+  // row number but the same stable WhatsApp ID.
+  assert.equal(await finish(await collect(103),page(103,[message(103,100)])),204)
+  assert.equal((await status()).pending,false)
+}
+const position=whatsapp?104:103
+const lost=await collect(position)
+mode=503
+const before=t
+duringWait=async()=>assert.equal(await finish(lost,page(position,[message(105,200)])),204)
+const fallback=await pending({wait_seconds:30})
+assert.equal(fallback.messages.length,1)
+assert.ok(t-before<3000)
+await drain()
+mode=200
+t+=2000
+await api.dispatchConversation(env,now,gen)
+assert.equal(events.at(-1).event.eventId,events.at(-2).event.eventId)
+assert.equal((await ack(fallback.cursor)).more_pending,false)
+assert.equal((await status()).latency.stages.detection_to_event.n,3)
+await remove(endpoint,filter)
+assert.equal((await request('get_pending',{...byID,status_only:true})).subscription.status,'completed')
+await request('unsubscribe',byID)
+assert.equal(stream(gen),undefined)
+assert.equal(sql.prepare('SELECT count(*) AS n FROM observed_replies').get().n,0)
+// The older host may only expose watch_id in registration and update.
+pin=live
+const once=await request('subscribe',{...direct,mode:'once',timeout_seconds:30})
+assert.equal(once.subscription.notifications,'unregistered')
+const stable=once.data.event.arguments
+assert.ok((await register(endpoint,stable)).result.id)
+const second=receiver()
+assert.ok((await register(second,stable)).result.id)
+await remove(endpoint,stable)
+const oncePage=await collect(100)
+assert.equal(await finish(oncePage,page(100,[message(101,500)])),204)
+await drain()
+const last=await request('get_pending',target)
+assert.equal(last.subscription.status,'completed')
+assert.equal(last.subscription.notifications,'active')
+assert.equal(last.data.messages.length,1)
+await request('acknowledge',{...target,cursor:last.data.cursor})
+const idle=await devicePost('poll',{time:++t,challenge:randomUUID()})
+assert.equal(idle.status,204)
+await request('unsubscribe',target)
+await request('unsubscribe',target)
+await drain()
+// A late, authenticated submission result must resolve only its claimed
+// receipt, without changing the expiry policy for ordinary device results.
+{
+  const route={chat_id:live.chat_id}, text='Delayed fixture', draft_id=randomUUID()
+  const address='+12025550123'
+  const kind=whatsapp?'whatsapp':'imessage'
+  duringWait=async()=>{
+    const job=await poll()
+    const data={draft_id,text,...(whatsapp?{...route,confirmation_name:'Alex',expires_in_seconds:180}
+      :{recipients:[address],expires_at:t+180000})}
+    assert.equal(await finish(job,{data}),204)
+  }
+  await request('prepare_message',{...route,transport:kind,text})
+  await request('send_message',{draft_id})
+  const claimed=await poll()
+  t=claimed.deadline+750
+  const status=async()=>(await request('get_send_status',{correlation_id:draft_id})).data.status
+  assert.equal(await status(),'uncertain')
+  const data=whatsapp?{draft_id,...route,status:'submitted',message_id:'late.1'}:{status:'submitted'}
+  if (whatsapp) assert.equal(await finish(claimed,{data:{...data,chat_id:'wrong'}}),409)
+  assert.equal(await finish(claimed,{data}),204)
+  assert.equal(await finish(claimed,{data}),409)
+  assert.equal(await status(),whatsapp?'sent':'submitted')
+}
+sql.close()
+console.log('PASS 11-tool contract and registration, delayed tasks, 15–30 s fallback, latency, deduplication, one-shot and persistent acknowledgements')

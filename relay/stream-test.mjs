@@ -81,7 +81,7 @@ function runtime() {
     crypto, btoa, atob, setTimeout, clearTimeout, fetch: fakeFetch,
   })
 }
-let api = runtime(), relay = api.createRelay({ now, sleep })
+let api = runtime(), relay = api.createRelay({ legacyApi:true, now, sleep })
 const c = await api.config(env)
 const post = (path, body, headers) => relay.fetch(
   new Request('https://fixture.invalid' + path, { method: 'POST', body, headers }), env, ctx)
@@ -241,7 +241,7 @@ assert.equal(events.length, n + 1)
 // A restart or an accepted webhook does not consume anything. Only a
 // fetched head may be acknowledged, and two acknowledgements advance once.
 api = runtime()
-relay = api.createRelay({ now, sleep })
+relay = api.createRelay({ legacyApi:true, now, sleep })
 const unfetched = 'fetch_pending_batch_before_acknowledging_its_exact_cursor'
 assert.equal((await status()).pending, true)
 await ack(cursor, unfetched)

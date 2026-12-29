@@ -84,7 +84,7 @@ assert.deepEqual(schema.payloadSchema.required, ['watch_id'])
 const unauthorized = new Request('https://fixture.invalid/mcp', { method: 'POST',
   headers: { 'oai-authenticated-user-id': 'different-owner' },
   body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'events/subscribe', params }) })
-assert.equal((await api.createRelay({ now }).fetch(unauthorized, env)).status, 403)
+assert.equal((await api.createRelay({ legacyApi:true, now }).fetch(unauthorized, env)).status, 403)
 for (const url of [
   'http://chatgpt.com/x', 'https://chatgpt.com.evil.invalid/x', 'https://chatgpt.com@127.0.0.1/',
   'https://api.openai.com:9999/x', 'https://sub.chatgpt.com/', 'https://chatgpt.com/path#fragment',

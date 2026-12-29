@@ -154,10 +154,11 @@ class Client:
         try:
             with self._directory() as folder:
                 # --max-size-mb uses whole MiB. The reader checks metadata
-                # first and we enforce the smaller bridge limit again here.
+                # first and we enforce the exact byte limit again here.
                 target = str(Path(folder) / "download")
                 data = self._read("media", "download", "--chat", jid, "--id", message_id,
-                                  "--output", target, "--max-size-mb", "1", cap_ms=15000)
+                                  "--output", target, "--max-size-mb", str(_FILE_LIMIT // (1024 * 1024)),
+                                  cap_ms=15000)
                 size = data.get("bytes")
                 if (data.get("chat") != jid or data.get("id") != message_id or data.get("path") != target
                         or data.get("downloaded") is not True or data.get("read_only") is not True

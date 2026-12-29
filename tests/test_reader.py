@@ -108,6 +108,18 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(alice["preview"]["direction"], "sent")
         self.assertNotIn("unread", alice["preview"])
 
+    def test_page_has_more_only_when_another_matching_item_exists(self):
+        for op, args in (("unread_messages", {}), ("find_conversations", {"query": "b"}),
+                         ("recent_messages", {"view": "conversations"}),
+                         ("conversation_history", {"chat_id": self.alice}),
+                         ("search_whatsapp", {"query": "Café"})):
+            with self.subTest(op=op):
+                result = self.reader.read(op, args)
+                size = len(result.get("messages", result.get("conversations", [])))
+                self.assertGreater(size, 1)
+                self.assertTrue(self.reader.read(op, dict(args, limit=size-1))["truncated"])
+                self.assertNotIn("truncated", self.reader.read(op, dict(args, limit=size)))
+
     def test_search_literal_unicode_and_scoped(self):
         self.assertEqual(self.ids("search_whatsapp", query="CAFÉ"), ["a3", "b1"])
         self.assertEqual(self.ids("search_whatsapp", query="café", chat_id=self.alice), ["a3"])

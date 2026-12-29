@@ -256,12 +256,95 @@ class ActionsTest(unittest.TestCase):
         with self.assertRaisesRegex(Problem, "draft_unavailable"):
             self.call("send_attachment", draft)
 
+    def test_large_upload_sequential_bound_and_verified_before_draft(self):
+        step = 768 * 1024
+        data = b"%PDF-" + b"f" * (2 * 1024 * 1024 - 5)
+        fields = dict(**TARGET, filename="file.pdf", transfer_id=str(uuid.uuid4()), size=len(data),
+                      sha256=hashlib.sha256(data).hexdigest())
+
+        def chunk(offset, **updates):
+            frame = {**fields, "offset": offset, "data": encoded(data[offset:offset + step]), **updates}
+            return self.call("prepare_attachment", frame)
+
+        first = chunk(0)
+        self.assertEqual(first, {"transfer_id": fields["transfer_id"], "offset": step})
+        self.assertIsNone(self.inbox._draft)
+        for update in ({"contact": "Bob"}, {"filename": "b.pdf"}, {"transfer_id": str(uuid.uuid4())},
+                       {"sha256": "0"*64}, {"data": encoded(b"too short")}):
+            with self.assertRaises(Problem):
+                chunk(step, **update)
+        with self.assertRaises(Problem):
+            chunk(step * 2)
+        self.assertEqual(chunk(step)["offset"], step*2)
+        with self.assertRaises(Problem):
+            chunk(step)
+        with self.assertRaisesRegex(Problem, "invalid_transfer"):
+            chunk(step * 2, data=encoded(b"x" * (len(data) - step * 2)))
+        self.assertIsNone(self.inbox._draft)
+        self.assertIsNone(self.inbox._upload)
+        chunk(0)
+        chunk(step)
+        draft = chunk(step * 2)
+        self.assertEqual(draft["size"], len(data))
+        self.assertEqual(draft["sha256"], fields["sha256"])
+        self.assertIsNone(self.inbox._upload)
+        self.client.send_file.assert_not_called()
+        self.call("send_attachment", submission(draft))
+        self.client.send_file.assert_called_once_with(PEER, "file.pdf", data)
+
+    def test_large_download_is_loaded_once_and_bound_to_exact_message(self):
+        data = b"%PDF-" + b"x" * (2 * 1024 * 1024 - 5)
+        self.reader.attachment.return_value = dict(jid=PEER, filename="a.pdf", mime_type="application/pdf",
+                                                   size=len(data))
+        self.client.download.return_value = data
+        source = dict(chat_id=CHAT, message_id="msg1")
+        first = self.call("read_attachment", source)
+        step = 768 * 1024
+        self.assertEqual(first["offset"], 0)
+        self.assertEqual(first["size"], len(data))
+        self.assertEqual(first["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(len(base64.b64decode(first["data"])), step)
+        frame = dict(**source, transfer_id=first["transfer_id"], offset=step)
+        for update in ({"offset": step*2}, {"transfer_id": str(uuid.uuid4())}, {"chat_id": "wa_b"},
+                       {"message_id": "msg2"}, {"offset": True}):
+            with self.assertRaises(Problem):
+                self.call("read_attachment", {**frame, **update})
+        second = self.call("read_attachment", frame)
+        third = self.call("read_attachment", {**frame, "offset": step*2})
+        self.assertEqual(b"".join(base64.b64decode(p["data"]) for p in (first, second, third)), data)
+        self.client.download.assert_called_once_with(PEER, "msg1")
+        self.assertIsNone(self.inbox._download_cache)
+        with self.assertRaises(Problem):
+            self.call("read_attachment", frame)
+
+    def test_incomplete_file_transfers_expire_and_new_drafts_replace_them(self):
+        step = 768 * 1024
+        raw = b"a" * (step + 1)
+        frame = dict(**TARGET, filename="file.txt", transfer_id=str(uuid.uuid4()), size=len(raw),
+                     sha256=hashlib.sha256(raw).hexdigest(), offset=0, data=encoded(raw[:step]))
+        final = {**frame, "offset": step, "data": encoded(raw[step:])}
+        with patch("bridge.actions.time.monotonic", return_value=1):
+            self.call("prepare_attachment", frame)
+            self.reader.attachment.return_value = dict(jid=PEER, filename="a.txt", mime_type="text/plain",
+                                                       size=len(raw))
+            self.client.download.return_value = raw
+            self.call("read_attachment", {"chat_id": CHAT, "message_id": "msg1"})
+        with patch("bridge.actions.time.monotonic", return_value=62):
+            with self.assertRaisesRegex(Problem, "invalid_transfer"):
+                self.call("prepare_attachment", final)
+        self.assertIsNone(self.inbox._upload)
+        self.assertIsNone(self.inbox._download_cache)
+        self.call("prepare_attachment", frame)
+        self.prepare()
+        self.assertIsNone(self.inbox._upload)
+        self.client.send_file.assert_not_called()
+
     def test_filename_content_and_size_validation(self):
         for name in ("../note.txt", "/note.txt", "D:\\note.txt", "no:te.txt",
                      "a\n.txt", "a.exe", ".txt", "a.jpeg", "a.png", "a.pdf"):
             with self.subTest(name=name), self.assertRaisesRegex(Problem, "unsupported_attachment"):
                 self.prepare_file(name)
-        for data in (b"\xff", b"\x00test", b"", b"a" * (512 * 1024 + 1)):
+        for data in (b"\xff", b"\x00test", b"", b"a" * (2 * 1024 * 1024 + 1)):
             with self.assertRaises(Problem):
                 self.prepare_file(data=data)
         for name, data in (("a.PDF", b"%PDF-1.4"), ("a.jpeg", b"\xff\xd8\xff\xe0"),
@@ -271,7 +354,7 @@ class ActionsTest(unittest.TestCase):
             self.call("prepare_attachment", {**TARGET, "filename": "a.txt", "data": "not base64!"})
 
     def test_download_validates_metadata_before_transfer_and_size_after(self):
-        metadata = dict(jid=PEER, filename="note.txt", mime_type="text/plain", size=512 * 1024 + 1)
+        metadata = dict(jid=PEER, filename="note.txt", mime_type="text/plain", size=2 * 1024 * 1024 + 1)
         self.reader.attachment.return_value = metadata
         args = dict(chat_id=CHAT, message_id="msg1")
         with self.assertRaisesRegex(Problem, "attachment_too_large"):
