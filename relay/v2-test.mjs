@@ -278,7 +278,7 @@ const name='reply.received'
 const eventsList=(await rpc('events/list')).result.events
 assert.deepEqual(eventsList.map(e=>e.name),[name])
 assert.doesNotMatch(JSON.stringify(eventsList),/watch_id/)
-assert.deepEqual(eventsList[0].payloadSchema.required,['subscription_id'])
+assert.deepEqual(eventsList[0].payloadSchema.required,['subscription_id','cursor','message_id'])
 for (const field of ['chat_id','subscription_id','transport']) assert.ok(eventsList[0].inputSchema.properties[field])
 const register=(delivery,filter,options={})=>rpc('events/subscribe',{name,arguments:filter,delivery,...options})
 const remove=(delivery,filter)=>rpc('events/unsubscribe',{name,arguments:filter,delivery:{mode:'webhook',url:delivery.url}})
@@ -301,8 +301,10 @@ const missing={subscription_id:randomUUID()}
 assert.equal((await register(endpoint,missing)).error.data.reason,'subscription_not_found')
 assert.deepEqual((await remove(endpoint,missing)).result,{})
 await register(endpoint,{...direct,live_support:false})
+sql.prepare('UPDATE conversation_streams SET due=? WHERE stopped IS NULL').run(t+8000)
 assert.equal((await request('get_pending',{...target,status_only:true})).subscription.live_support,false)
 await register(endpoint,direct)
+assert.equal(sql.prepare('SELECT due FROM conversation_streams').get().due,t)
 const current=await request('subscribe',target)
 const gen=current.data.subscription_id
 const filter=current.data.event.arguments
@@ -323,7 +325,21 @@ const ack=async cursor=>(await request('acknowledge',{...byID,cursor})).data
 const start=t
 assert.deepEqual((await pending({wait_seconds:15})).messages,[])
 assert.equal(t-start,15000)
-const a=await collect(100)
+// An overdue live check gets the next device poll before another
+// routine read. Once collected the read can claim the free mailbox.
+let a
+duringWait=async()=>{
+  a=await collect(100)
+  duringWait=async()=>{
+    const job=await poll()
+    assert.equal(job.op,whatsapp?'connection_status':'status')
+    const data={read_access:true,writes_enabled:true,send_policy:'chat_review',
+      ...(whatsapp?{connected:true,attachments_enabled:true}:{contacts_access:true,reactions_enabled:false})}
+    assert.equal(await finish(job,{data}),204)
+  }
+}
+assert.equal((await request('connection_status')).data.connected,true)
+assert.ok(a)
 const page1=page(100,[message(101,5000)],true)
 held={started:Promise.withResolvers(),release:Promise.withResolvers()}
 assert.equal(await finish(a,page1),204)
@@ -331,7 +347,8 @@ await held.started.promise
 const sent=events.at(-1)
 verify(sent,endpoint,registration.id)
 assert.equal(sent.event.name,name)
-assert.deepEqual(sent.event.data,{subscription_id:gen})
+assert.deepEqual(sent.event.data,{subscription_id:gen,cursor:sent.event.cursor,message_id:whatsapp?'message.101':'101'})
+assert.ok(!sent.body.includes('private reply'))
 assert.equal(await finish(a,page1),409)
 assert.equal(await finish(await collect(101),page(101,[message(102,1000),message(103,60000)])),204)
 assert.equal(batches(gen).length,2)
@@ -339,8 +356,23 @@ assert.equal(events.length,n+1)
 held.release.resolve()
 held=null
 await drain()
-const accepted=t
-const started=t+=137000
+// Simulate an idle agent. Notification B should already have been posted
+// and accepted, but B must never be consumed or acknowledged ahead of A.
+assert.equal(events.length,n+2)
+const notifiedNext=events.at(-1)
+assert.deepEqual(notifiedNext.event.data,{
+  subscription_id:gen,cursor:batches(gen)[1].cursor,message_id:whatsapp?'message.102':'102',
+})
+assert.equal(batches(gen)[1].first_post,t)
+assert.equal(batches(gen)[1].accepted,t)
+assert.ok(!notifiedNext.body.includes('private reply'))
+t+=63000
+const later=await pending({event_cursor:notifiedNext.event.data.cursor})
+assert.equal(later.earlier_cursor,sent.event.data.cursor)
+assert.deepEqual(later.messages,[])
+assert.ok(batches(gen).every(b=>b.fetched==null))
+await request('acknowledge',{...byID,cursor:notifiedNext.event.data.cursor},'invalid_cursor')
+const started=t+=123000
 t+=200
 const attempts=await Promise.all([0,1].map(()=>pending({event_cursor:sent.event.cursor,task_started_at:started})))
 assert.equal(attempts.filter(item=>item.already_claimed).length,1)
@@ -348,10 +380,12 @@ const head=attempts.find(item=>!item.already_claimed)
 assert.equal(head.messages.length,1)
 assert.equal(head.more_pending,true)
 assert.equal(head.replayed,false)
-assert.equal(head.timing.acceptance_to_task_ms,137000)
+assert.equal(head.timing.acceptance_to_task_ms,186000)
+assert.equal((await pending({wait_seconds:15})).already_claimed,true)
+assert.equal((await pending({event_cursor:notifiedNext.event.data.cursor})).earlier_cursor,head.cursor)
 assert.equal(head.timing.first_read_at,t)
 assert.equal((await pending()).replayed,true)
-assert.equal((await status()).latency.stages.acceptance_to_task.p95_ms,137000)
+assert.equal((await status()).latency.stages.acceptance_to_task.p95_ms,186000)
 assert.equal((await status()).latency.stages.task_to_first_read.p50_ms,200)
 assert.equal((await status()).latency.stages.phone_ingress_to_detection.n,0)
 assert.equal((await status()).latency.stages.source_to_detection.p50_ms,1000)
@@ -410,7 +444,16 @@ await drain()
 assert.equal(events.length,n+2)
 assert.equal((await pending({event_cursor:head.cursor})).already_handled,true)
 assert.equal((await status()).timing.first_read_at,null)
-const tail=await pending()
+assert.ok(pair.every(r=>r.next_event_cursor===notifiedNext.event.data.cursor))
+const claims=await Promise.all([
+  pending({event_cursor:pair[0].next_event_cursor}),
+  pending({wait_seconds:30}),
+  pending({event_cursor:notifiedNext.event.data.cursor}),
+])
+assert.equal(claims.filter(x=>x.already_claimed).length,2)
+const tail=claims.find(x=>!x.already_claimed)
+assert.equal(tail.timing.detection_to_webhook_ms,0)
+assert.equal(tail.cursor,notifiedNext.event.data.cursor)
 assert.deepEqual(tail.messages.map(x=>x.message_id),whatsapp?['message.102','message.103']:['102','103'])
 assert.equal((await ack(tail.cursor)).more_pending,false)
 assert.equal((await status()).pending,false)
@@ -447,6 +490,38 @@ await api.dispatchConversation(env,now,gen)
 assert.equal(events.at(-1).event.eventId,events.at(-2).event.eventId)
 assert.equal((await ack(fallback.cursor)).more_pending,false)
 assert.equal((await status()).latency.stages.detection_to_event.n,3)
+// Keep every batch unacknowledged through a long host scheduling delay.
+// Duplicate wakeups and the live fallback race for each page on resumption.
+{
+  const initial=events.length, count=48, ids=[]
+  let row=105
+  for (let i=0;i<count;i++) {
+    t+=1650
+    const items=Array.from({length:4},(_,j)=>message(row+j+1,j*10))
+    assert.equal(await finish(await collect(row),page(row,items)),204)
+    row+=items.length
+    await drain()
+    assert.equal(events.length,initial+i+1)
+  }
+  const burst=events.slice(initial).map(e=>e.event.data)
+  assert.equal(new Set(burst.map(d=>d.cursor)).size,count)
+  t+=186000
+  assert.equal((await pending({event_cursor:burst.at(-1).cursor})).earlier_cursor,burst[0].cursor)
+  for (let i=0;i<count;i++) {
+    const event_cursor=burst[i].cursor
+    const results=await Promise.all([
+      pending({event_cursor}),pending({event_cursor}),pending({wait_seconds:20}),pending({event_cursor}),
+    ])
+    assert.equal(results.filter(r=>r.already_claimed).length,3)
+    const win=results.find(r=>!r.already_claimed)
+    assert.equal(win.messages[0].message_id,burst[i].message_id)
+    ids.push(...win.messages.map(m=>m.message_id))
+    assert.equal((await ack(win.cursor)).next_event_cursor,burst[i+1]?.cursor)
+    assert.equal((await pending({event_cursor})).already_handled,true)
+  }
+  assert.deepEqual(ids,Array.from({length:count*4},(_,i)=>(whatsapp?'message.':'')+(106+i)))
+  assert.equal((await status()).pending,false)
+}
 await remove(endpoint,filter)
 assert.equal((await request('get_pending',{...byID,status_only:true})).subscription.status,'completed')
 await request('unsubscribe',byID)
@@ -492,6 +567,13 @@ await drain()
   const claimed=await poll()
   t=claimed.deadline+750
   const status=async()=>(await request('get_send_status',{correlation_id:draft_id})).data.status
+  const proofPending=(await request('get_send_status',{correlation_id:draft_id})).data
+  assert.equal(proofPending.status,'queued')
+  assert.equal(proofPending.pending_until,proofPending.queued_at+60000)
+  assert.equal(proofPending.confirmed_at,null)
+  t=proofPending.pending_until-1
+  assert.equal(await status(),'queued')
+  t+=1
   assert.equal(await status(),'uncertain')
   const data=whatsapp?{draft_id,...route,status:'submitted',message_id:'late.1'}:{status:'submitted'}
   if (whatsapp) assert.equal(await finish(claimed,{data:{...data,chat_id:'wrong'}}),409)

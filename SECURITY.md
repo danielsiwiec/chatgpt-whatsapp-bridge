@@ -17,7 +17,7 @@ The Swift helper makes outbound HTTPS requests to the enrolled origin and reject
 
 ## Conversation monitoring
 
-The relay encrypts the selected chat, callback details and pending batches. It retains opaque deduplication keys for observed messages for the lifetime of the queue. Opaque identifiers, observation keys, cursor and scheduling details, stage timestamps and outcome codes can reveal activity patterns. Signed `reply.received` callbacks use verified HTTPS destinations and an opaque `subscription_id`. Fetching the pending batch through the owner’s tools brings its contents into ChatGPT. A callback never authorizes a send.
+The relay encrypts the selected chat, callback details and pending batches. It retains opaque deduplication keys for observed messages for the lifetime of the queue. Opaque identifiers, observation keys, cursor and scheduling details, stage timestamps and outcome codes can reveal activity patterns. Signed `reply.received` callbacks to verified HTTPS destinations include `subscription_id`, the batch `cursor` and the first `message_id`. Treat these identifiers as private. The event omits message content and participant addresses. Fetching the pending batch through the owner’s tools brings its contents into ChatGPT. A callback never authorizes a send.
 
 **Persistent monitoring continues after live priority ends.** The relay holds up to 64 pending batches per subscription. At capacity it pauses collection. Acknowledging a batch clears its encrypted message payload. Cursor and timing records remain for up to 24 hours for acknowledgement retries and latency reporting, with cleanup on later activity. A one-shot subscription stops after one batch or timeout. Its remaining data expires after 24 hours unless removed sooner.
 

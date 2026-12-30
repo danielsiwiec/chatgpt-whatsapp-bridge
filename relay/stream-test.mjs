@@ -56,12 +56,13 @@ let t = 1800000000000, mode = 200, held, pin, duringWait
 const now = () => t
 async function fakeFetch(url, options) {
   const event = JSON.parse(options.body)
+  const responseStatus = mode
   events.push({ url, ...options, event })
   if (held && event.eventId) {
     held.started.resolve()
     await held.release.promise
   }
-  return Response.json({ challenge: event.challenge }, { status: mode })
+  return Response.json({ challenge: event.challenge }, { status: responseStatus })
 }
 function verify(request, receiver, id) {
   const { headers, body } = request
@@ -233,10 +234,14 @@ assert.equal(events.length, n + 1)
 const encrypted = JSON.stringify([stream(gen), batches(gen)])
 for (const value of [owner, device, replacement.url, replacement.secret, one.text, pair[1].text, account_tag])
   assert.ok(!encrypted.includes(value))
+// A live callback can notify the next page after acceptance, before
+// the first page is acknowledged. The second callback needs a retry.
+mode = 503
 held.release.resolve()
 held = null
 await drain()
-assert.equal(events.length, n + 1)
+assert.equal(events.length, n + 2)
+assert.equal(events.at(-1).event.cursor, batches(gen)[1].cursor)
 
 // A restart or an accepted webhook does not consume anything. Only a
 // fetched head may be acknowledged, and two acknowledgements advance once.
@@ -247,7 +252,7 @@ assert.equal((await status()).pending, true)
 await ack(cursor, unfetched)
 await ack(batches(gen)[1].cursor, unfetched)
 const started = ++t
-t += 1200
+t += 400
 const head = await pending({ task_started_at: started })
 assert.deepEqual(head.messages, [one])
 assert.equal(head.cursor, cursor)

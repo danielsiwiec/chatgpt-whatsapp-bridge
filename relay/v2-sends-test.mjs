@@ -153,17 +153,21 @@ for (const [medium,file] of (wa ? [['whatsapp',false],['whatsapp',true]]
   assert.equal(slot(),undefined)
 }
 
-// Only a verification job may follow an uncertain SMS. An independently
+// Only a verification job may follow an unverified SMS. An independently
 // restarted Worker still returns the same correlation and a later exact ID.
 if (!wa) {
   await prepare('sms',false)
   assert.equal((await send()).data.status,'queued')
   const job = await api.open(c.key,'job',slot().packet)
   sql.exec("UPDATE "+mailbox+" SET state='claimed',packet=''")
+  sql.prepare('UPDATE message_drafts SET claimed=? WHERE ticket=?').run(t,job.ticket)
   const delayed = {owner,device,ticket:job.ticket,deadline:job.deadline,data:{status:'unverified'}}
   assert.equal(await api.finishSMS(env,c,delayed,now),true)
-  assert.equal((await check()).data.status,'uncertain')
-  assert.equal((await send()).data.status,'uncertain')
+  const pending=(await check()).data
+  assert.equal(pending.status,'queued')
+  assert.equal(pending.pending_until,t+60000)
+  assert.equal(pending.confirmed_at,null)
+  assert.equal((await send()).data.status,'queued')
   assert.equal(slot(),undefined)
   t+=750
   api=runtime()
@@ -175,6 +179,7 @@ if (!wa) {
   const verify = await api.open(c.key,'job',assignment.packet)
   assert.equal(verify.op,'check_sms_send')
   assert.deepEqual(plain(verify.args),{correlation_id:draft})
+  assert.equal((await check()).data.status,'queued')
   const result = {owner,device,ticket:verify.ticket,deadline:verify.deadline,data:{status:'sent',message_id:99}}
   assert.equal(await api.finishSMS(env,c,result,now),true)
   const final = await check()
@@ -182,6 +187,7 @@ if (!wa) {
   assert.equal(final.data.message_id,'99')
   assert.equal(final.data.correlation_id,draft)
   assert.equal(final.data.confirmed_at,t)
+  assert.equal(final.data.pending_until,undefined)
 }
 const expired = await prepare()
 t+=180001
