@@ -396,6 +396,14 @@ async function inboxPoll(req, db, c, poll, started, now, sleep, env, ctx) {
              WHERE q.generation=b.generation AND q.acknowledged IS NULL
                AND (s.live_until<=? OR q.due IS NOT NULL))
            ORDER BY (s.live_until>?) DESC,b.due LIMIT 1) AS dispatch_gen,
+          (SELECT b.cursor FROM conversation_streams s JOIN reply_batches b USING(generation)
+           WHERE s.live_until>? AND s.stopped IS NULL AND s.callback_expires>?
+             AND b.acknowledged IS NULL AND b.fetched IS NULL AND b.due IS NULL
+             AND b.reminder_at IS NULL AND b.accepted<=?
+             AND b.seq=(SELECT min(seq) FROM reply_batches h WHERE h.generation=b.generation AND h.acknowledged IS NULL)
+           ORDER BY b.accepted LIMIT 1) AS reminder,
+          (SELECT draft FROM receipt_notifications WHERE due<=? ORDER BY due LIMIT 1) AS receipt_notice,
+          EXISTS(SELECT 1 FROM receipt_listeners WHERE expires<=?) AS expired_listeners,
           EXISTS(SELECT 1 FROM reply_batches WHERE acknowledged<?) AS expired_batches,
           EXISTS(SELECT 1 FROM conversation_streams WHERE callback_expires<=?) AS expired_callbacks,
           EXISTS(SELECT 1 FROM wa_receipts WHERE expires<=?) AS receipt_due,
@@ -404,11 +412,20 @@ async function inboxPoll(req, db, c, poll, started, now, sleep, env, ctx) {
          FROM bridge_poll_guard g LEFT JOIN bridge_mailbox m ON m.slot=g.slot WHERE g.slot=1 AND g.seen=?`,
       )
       .bind(now(), now(), now(), now(), now(), now(), now(), now(), now()-60000, now(), now(), now(), now(), now(), now(),
-        now()-86400000, now(), now(), now(), now()-86400000, poll.time)
+        now(), now(), now()-10000, now(), now(), now()-86400000, now(), now(), now(), now()-86400000, poll.time)
       .first()
     if (!row || stale()) break
     fast = !!row.fast
     if (row.dispatch_gen) await scheduleDispatch(env,now,ctx,row.dispatch_gen)
+    if (row.reminder || row.receipt_notice || row.expired_listeners) {
+      const tasks=[]
+      if (row.reminder) tasks.push(remindUnread(env,now,row.reminder))
+      if (row.receipt_notice && c.allowSend) tasks.push(dispatchReceipt(env,now,row.receipt_notice))
+      if (row.expired_listeners) tasks.push(db.prepare('DELETE FROM receipt_listeners WHERE expires<=?').bind(now()).run())
+      const work=Promise.allSettled(tasks)
+      if (ctx?.waitUntil) ctx.waitUntil(work)
+      else await work
+    }
     if (row.notify) {
       // Run notification work independently of the Mac's next assignment.
       const dispatch = processEvents(env, now).catch(() => {})
@@ -470,8 +487,14 @@ async function inboxPoll(req, db, c, poll, started, now, sleep, env, ctx) {
       .run()
     if (!changed(claim)) break
     if (submissions.has(job.op)) {
+      const claimedAt=now()
       await db.prepare('UPDATE message_drafts SET claimed=? WHERE ticket=? AND claimed IS NULL')
-        .bind(now(),row.ticket).run()
+        .bind(claimedAt,row.ticket).run()
+      // A diagnostic write must never hold up the assignment or trigger a retry.
+      const recordClaim=async()=>db.prepare(`UPDATE reply_batches SET device_claimed=coalesce(device_claimed,?)
+        WHERE send_key=(SELECT id FROM message_drafts WHERE ticket=?)`).bind(claimedAt,row.ticket).run()
+      if (ctx?.waitUntil) ctx.waitUntil(recordClaim().catch(()=>{}))
+      else await recordClaim().catch(()=>{})
     }
     return new Response(packet, { headers: { 'cache-control': 'no-store', 'content-type': 'text/plain' } })
   }
@@ -585,7 +608,7 @@ async function admitJob(insert, op, ticket, deadline, packet, now, sleep, signal
   // After one second overdue, a live chat gets a chance to collect before
   // another routine read. Drafts and transfers never wait on this check.
   const tryInsert = t => insert.bind(ticket, deadline, packet,
-    t, waitableReads.has(op) ? t - 1000 : -1, t, t).run()
+    t, waitableReads.has(op) ? t - 1000 : -1, t, waitableReads.has(op)?t:Number.MAX_SAFE_INTEGER, t).run()
   let result = await tryInsert(now())
   if (!waitableReads.has(op)) return result
   for (let i = 0; result.meta.changes === 0 && i < 12; i++) {
@@ -627,7 +650,7 @@ async function exchangeFrame(env, op, args, now, sleep, signal, requested) {
     `INSERT INTO bridge_mailbox(slot,ticket,deadline,state,packet) SELECT 1,?,?,'queued',? WHERE NOT EXISTS (
       SELECT 1 FROM conversation_streams WHERE live_until>? AND due<=? AND ticket IS NULL
         AND stopped IS NULL AND (once_until IS NULL OR once_until>?)
-    )
+    ) AND NOT EXISTS (SELECT 1 FROM message_drafts WHERE ticket IS NULL AND priority_until>?)
     ON CONFLICT(slot) DO UPDATE SET ticket=excluded.ticket, deadline=excluded.deadline, state='queued',
     packet=excluded.packet WHERE bridge_mailbox.deadline<=?`,
   )
@@ -1089,6 +1112,8 @@ const streamHead = (db, generation) => db.prepare(
 const elapsed = (from,to) => from == null || to == null || to < from ? null : to-from
 const streamTiming = page => ({
   phone_ingress_at:null,source_message_at:page.source_at,first_read_at:page.fetched,
+  send_queued_at:page.submitted,device_claimed_at:page.device_claimed??null,
+  client_submitted_at:page.client_submitted??null,unread_reminder_at:page.reminder_at||null,
   send_submitted_at:page.submitted,send_confirmed_at:page.confirmed,send_status:page.send_outcome,
   detected_at:page.detected, webhook_sent_at:page.first_post, webhook_accepted_at:page.accepted,
   task_started_at:page.started, first_fetch_at:page.fetched, acknowledged_at:page.acknowledged,
@@ -1157,7 +1182,7 @@ async function startConversation(env, c, id, args, now, run) {
       await db.prepare(
         `INSERT OR IGNORE INTO conversation_streams (id,generation,packet,created,live_until,due,once_until,auto_registered)
          SELECT ?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM conversation_streams WHERE stopped IS NULL AND (once_until IS NULL OR once_until>?))<8`,
-      ).bind(id,generation,packet,t,args.live_support ? t + 1800000 : 0,t,
+      ).bind(id,generation,packet,t,args.live_until ?? (args.live_support ? t + 1800000 : 0),t,
         args.once_seconds?t+args.once_seconds*1000:null,args.auto?1:0,t).run()
       row = await streamRow(db, id)
       if (!row) return { error:'capacity_reached' }
@@ -1165,10 +1190,11 @@ async function startConversation(env, c, id, args, now, run) {
   }
   await readStream(c, row)
   if (args.live_support !== undefined) {
-    const until = args.live_support ? now()+1800000 : 0
+    const until = args.live_until ?? (args.live_support ? now()+1800000 : 0)
     await db.prepare(
-      'UPDATE conversation_streams SET live_until=?,due=CASE WHEN ticket IS NULL THEN min(due,?) ELSE due END WHERE generation=?',
-    ).bind(until, now(), row.generation).run()
+      `UPDATE conversation_streams SET live_until=?,priority_managed=CASE WHEN ?=1 THEN priority_managed ELSE 1 END,
+        due=CASE WHEN ticket IS NULL THEN min(due,?) ELSE due END WHERE generation=?`,
+    ).bind(until, args.auto?1:0, now(), row.generation).run()
     row = await streamRow(db, id)
     if (!row) return { error:'inactive_conversation' }
   }
@@ -1405,11 +1431,11 @@ async function conversationRegistration(m,env,now,registration=null) {
   // Changing the endpoint and making queued pages available for notification
   // are one transaction. A stale replacement cannot rearm another callback.
   const update=db.prepare(`UPDATE conversation_streams SET callback=?,endpoint=?,callback_expires=?,registration='verified',
-    live_until=coalesce(?,live_until),
+    live_until=CASE WHEN priority_managed=1 OR (?=1 AND live_until>0) THEN live_until ELSE coalesce(?,live_until) END,
     due=CASE WHEN ?=1 AND ticket IS NULL THEN min(due,?) ELSE due END,
     stopped=CASE WHEN auto_registered=1 AND once_until IS NULL THEN NULL ELSE stopped END
     WHERE generation=? AND callback IS ?`).bind(encrypted,endpoint,sub.expires,
-      registration?.live===undefined?null:registration.live?now()+1800000:0,
+      registration?.live?1:0,registration?.live===undefined?null:registration.live?(registration.until??now()+1800000):0,
       registration?.live?1:0,now(),gen,row.callback)
   const saved=unchanged ? await update.run() : (await db.batch([
     update,
@@ -1569,7 +1595,8 @@ async function finishWA(env, c, result, now) {
   ).bind(packet, row.ticket, row.packet, row.ticket, receipt.deadline, now()).run()
   // Normal synchronous exchanges still need their original encrypted result.
   if (!changed(stored) || !receipt.async) return false
-  await apiRecordStatus(env,{...data,status:data.status==="submitted"?"sent":data.status},now)
+  await apiRecordStatus(env,{...data,submitted_at:data.status==='submitted'?data.completed_at:null,
+    status:data.status==='submitted'?'sent':data.status},now)
   const released = await env.DB.prepare(
     "DELETE FROM bridge_mailbox WHERE ticket=? AND deadline=? AND state='claimed'",
   ).bind(row.ticket, receipt.deadline).run()
@@ -1616,7 +1643,8 @@ function apiOutputFor(name) {
   const timing={...obj({
     source_message_at:ms,phone_ingress_at:ms,detected_at:ms,webhook_sent_at:ms,webhook_accepted_at:ms,
     task_started_at:ms,first_fetch_at:ms,first_read_at:ms,acknowledged_at:ms,
-    send_submitted_at:ms,send_confirmed_at:ms,send_status:nullable,webhook_attempts:num,webhook_status:nullable,
+    send_queued_at:ms,device_claimed_at:ms,client_submitted_at:ms,unread_reminder_at:ms,
+    send_submitted_at:{...ms,description:'Compatibility alias of send_queued_at, relay admission only.'},send_confirmed_at:ms,send_status:nullable,webhook_attempts:num,webhook_status:nullable,
     detection_to_webhook_ms:ms,webhook_to_acceptance_ms:ms,acceptance_to_task_ms:ms,acceptance_to_fetch_ms:ms,fetch_to_ack_ms:ms,
   }),description:'Unix millisecond timestamps and millisecond intervals. Unknown observations are null. The source timestamp can differ from arrival.'}
   const monitor={
@@ -1661,6 +1689,8 @@ function apiOutputFor(name) {
       already_claimed:{...flag,description:'Another fetch claimed this event. Avoid duplicate processing.'},
       already_handled:{...flag,description:'This event requires no further action.'},
       timing,last_acknowledged:timing,latency:obj({latest_batches:num,window_hours:num,limit:num,clock_notes:str,
+        oldest_unread_ms:ms,overdue_unread:num,unread_reminders:num,
+        last_incoming_at:{...ms,description:'Most recent detection in this window. Silence cannot establish external session state.'},
         stages:{type:'object',additionalProperties:obj({n:num,p50_ms:ms,p95_ms:ms})}})},
     acknowledge:{status:choice('acknowledged'),cursor,more_pending,timing,
       next_event_cursor:{...cursorSchema,description:'Claim the next waiting page with get_pending(event_cursor) before housekeeping.'},
@@ -1707,16 +1737,22 @@ function apiValid(schema,value) {
 }
 const apiSelector = {transport:apiTransport,chat_id:apiId}
 const apiLookup = {...apiSelector, subscription_id:cursorSchema}
+const maxLiveMs = 4 * 60 * 60 * 1000
+function validLiveDeadline(args,t) {
+  return args.live_until===undefined || (args.live_support!==false && args.mode!=='once' &&
+    args.live_until>t && args.live_until<=t+maxLiveMs)
+}
 const apiMonitorInput = {...apiSelector,after_message_id:apiId,live_support:{type:'boolean'},
+  live_until:{...apiClock,description:'Optional absolute end of persistent live priority in Unix ms, up to four hours from now. Implies live_support. Does not extend send authorization.'},
   mode:{type:'string',enum:['persistent','once']}, timeout_seconds:{type:'integer',minimum:15,maximum:900}}
 const apiMonitorTools=[
   apiTool('subscribe',
-    'Monitor an explicitly selected chat. Persistent by default, once waits for one batch (default 300 seconds). Start at latest arrival, or after_message_id. Reuse across sends. Enable live_support for 30 minutes of priority. For notifications use reply.received with the returned filter once, or register that event directly by chat_id. Check subscription.notifications before claiming alerts are active. Monitoring never authorizes sending.',
+    'Monitor an explicitly selected chat. Persistent by default, once waits for one batch (default 300 seconds). Start at latest arrival, or after_message_id. Reuse across sends. Use live_support for 30 minutes or live_until for an explicit end. Set live_support false to stop priority. Local monitoring cannot prove an external session is active. Silence is inconclusive. Pause on a reset and never requeue automatically. For notifications use reply.received with the returned filter once, or register that event directly by chat_id. Check subscription.notifications before claiming alerts are active. Monitoring never authorizes sending.',
     apiMonitorInput,['chat_id'],'monitor'),
   apiTool('unsubscribe','Stop the requested subscription and clear pending copies. Provide subscription_id or chat_id and transport. Leave device messages unchanged. Remove its notification task as well.',
     apiLookup,[],'monitor'),
   apiTool('get_pending',
-    'First action on reply.received. Use data.subscription_id from the event, or chat_id and transport. Pass data.cursor as event_cursor to claim once. If earlier_cursor is returned, claim that first. Deduplicate replayed messages by message_id. Handle the oldest batch before housekeeping. Acknowledge the returned data.cursor after processing. Use next_event_cursor from acknowledge to drain remaining batches. In live support, wait_seconds 15–30 waits on the relay without occupying the device slot for sends. Pass task_started_at in Unix ms only if known. status_only includes latency percentiles without marking messages read.',
+    'First action on reply.received. Use data.subscription_id from the event or chat_id and transport. If both IDs are supplied they must match. A subscription supplies any omitted transport. Pass data.cursor as event_cursor to claim once. If earlier_cursor is returned, claim that first. Deduplicate replayed messages by message_id. Handle the oldest batch before housekeeping. Acknowledge the returned data.cursor after processing. Use next_event_cursor from acknowledge to drain remaining batches. In live support, wait_seconds 15–30 waits on the relay without occupying the device slot for sends. Pass task_started_at in Unix ms only if known. status_only includes latency percentiles without marking messages read.',
     {...apiLookup,status_only:{type:'boolean'},task_started_at:apiClock,
       event_cursor:{...cursorSchema,description:'Claim one page by notification cursor, earlier_cursor or next_event_cursor. Omit for recovery.'},
       wait_seconds:{type:'integer',minimum:15,maximum:30}}),
@@ -1768,6 +1804,7 @@ function apiAdvice(code) {
     queue_full:'Drain get_pending and acknowledge handled pages to resume collection.',
     already_handled:'This event was already handled. Use a bounded live wait or check for newer batches.',
     subscription_required:'Provide either subscription_id or chat_id with the original transport.',
+    subscription_mismatch:'Verify the selected chat and transport against the original subscription. Retry get_pending only with matching identifiers.',
   }
   return messages[code] ?? streamAdvice(code).replaceAll('subscribe_conversation','subscribe').replaceAll('pending_replies','get_pending')
     .replaceAll('acknowledge_replies','acknowledge').replaceAll('conversation.reply','reply.received')
@@ -1822,7 +1859,8 @@ async function apiCall(m,env,now,sleep,req,ctx,isOwner,available) {
         // Diagnostics cannot turn a successful receipt into an error.
         try {
           const page=await env.DB.prepare('SELECT * FROM reply_batches WHERE cursor=?').bind(result.reply_cursor).first()
-          if (page) result.data.timing=streamTiming(page)
+          if (page && page.send_key===await apiDraftKey(await config(env),result.data.correlation_id))
+            result.data.timing=streamTiming({...page,send_outcome:result.data.status})
         } catch {}
       }
       return reply(result)
@@ -2023,15 +2061,23 @@ function apiAnchor(args) {
   const value=apiNativeID(args.after_message_id)
   return apiWA?{after_message_id:value}:{after_id:value}
 }
-async function apiFindMonitor(env,c,args,transport) {
-  if ((args.subscription_id!==undefined)===(args.chat_id!==undefined)) return {error:'subscription_required'}
-  const row=args.subscription_id
+async function apiFindMonitor(name,env,c,args,transport) {
+  const byID=args.subscription_id!==undefined, byChat=args.chat_id!==undefined
+  if (!byID && !byChat) return {error:'subscription_required'}
+  if (byID && byChat && name!=='get_pending') return {error:'subscription_required'}
+  // The subscription pins the generation. Never fall back to a newer chat subscription.
+  const row=byID
     ? await env.DB.prepare('SELECT * FROM conversation_streams WHERE generation=?').bind(args.subscription_id).first()
     : await streamRow(env.DB,await streamID(c,apiMonitorArgs(args,transport)))
   if (!row) return {error:'subscription_not_found'}
-  const state=await readStream(c,row)
-  if (args.transport && args.transport!==streamMedium(state.target)) return {error:'subscription_not_found'}
-  return {row,target:state.target}
+  const {target}=await readStream(c,row)
+  const medium=streamMedium(target)
+  if (byID && byChat) {
+    const selector=apiMonitorArgs(args,args.transport??medium)
+    if (selector.chat_id!==target.chat_id || streamMedium(selector)!==medium)
+      return {error:'subscription_mismatch'}
+  } else if (args.transport && args.transport!==medium) return {error:'subscription_not_found'}
+  return {row,target}
 }
 function apiSubscription(row,t) {
   if (!row) return {status:'inactive',notifications:'inactive',expires_at:null}
@@ -2054,6 +2100,13 @@ const apiStages={
   first_read_to_submission:['first_fetch_at','send_submitted_at'],
   submission_to_confirmation:['send_submitted_at','send_confirmed_at'],
   detection_to_submission:['detected_at','send_submitted_at'],
+  first_read_to_queue:['first_fetch_at','send_queued_at'],
+  queue_to_device_claim:['send_queued_at','device_claimed_at'],
+  device_claim_to_client_submission:['device_claimed_at','client_submitted_at'],
+  device_claim_to_confirmation:['device_claimed_at','send_confirmed_at'],
+  client_submission_to_confirmation:['client_submitted_at','send_confirmed_at'],
+  first_read_to_ack:['first_fetch_at','acknowledged_at'],
+  confirmation_to_ack:['send_confirmed_at','acknowledged_at'],
 }
 function apiPercentiles(samples) {
   const result={}
@@ -2066,11 +2119,17 @@ function apiPercentiles(samples) {
 }
 async function apiStats(db,generation,t) {
   const rows=await db.prepare(`SELECT detected,first_post,accepted,started,fetched,acknowledged,
-      source_at,submitted,confirmed,send_outcome,attempts,outcome FROM reply_batches
+      source_at,submitted,device_claimed,client_submitted,confirmed,send_outcome,attempts,outcome,reminder_at FROM reply_batches
       WHERE generation=? AND detected>=? ORDER BY seq DESC LIMIT 200`).bind(generation,t-86400000).all()
+  const unread=rows.results.filter(x=>x.fetched==null && x.acknowledged==null)
+  const oldest=unread.at(-1)
   return {window_hours:24,latest_batches:rows.results.length,limit:200,
+    oldest_unread_ms:oldest?elapsed(oldest.detected,t):null,
+    overdue_unread:unread.filter(x=>t-x.detected>10000).length,
+    unread_reminders:rows.results.filter(x=>x.reminder_at>0).length,
+    last_incoming_at:rows.results[0]?.detected??null,
     stages:apiPercentiles(rows.results.map(streamTiming)),
-    clock_notes:'Source is the message timestamp. Phone ingress is unavailable. Task start is known only when reported. Submission is relay admission. Confirmation requires positive evidence of sending. Delivery is never assumed.'}
+    clock_notes:'Source is the message timestamp. Phone ingress is unavailable. Task start is known only when reported. Legacy submission is relay admission. Device claim is relay assignment. Client submission uses observed evidence only. Confirmation requires positive evidence of sending. Delivery is never assumed.'}
 }
 // Instrumentation is best-effort. It can never cause a send retry. Select
 // the first linked send for this batch and never combine two different sends.
@@ -2079,13 +2138,18 @@ async function apiRecordStatus(env,data,now) {
     if (!data?.correlation_id) return
     const link=await apiReceiptLink(env,data.correlation_id,now)
     if (!uuid(link?.reply_cursor) || !Number.isSafeInteger(link.queued_at)) return
-    const key=await callbackIdentity('reply-send',link.reply_cursor,data.correlation_id)
+    const key=await apiDraftKey(await config(env),data.correlation_id)
+    const legacy=await callbackIdentity('reply-send',link.reply_cursor,data.correlation_id)
     const ok=['sent','delivered'].includes(data.status)
     const stamp=ok ? data.verified_at??data.completed_at??data.confirmed_at??now() : null
     await env.DB.prepare(`UPDATE reply_batches SET submitted=coalesce(submitted,?),send_key=?,
-        confirmed=coalesce(confirmed,?),send_outcome=CASE WHEN confirmed IS NULL THEN ? ELSE send_outcome END
-        WHERE cursor=? AND fetched IS NOT NULL AND fetched<=? AND (send_key IS NULL OR send_key=?)`)
-      .bind(link.queued_at,key,stamp,data.status,link.reply_cursor,link.queued_at,key).run()
+        device_claimed=coalesce(device_claimed,?),client_submitted=coalesce(client_submitted,?),
+        confirmed=coalesce(confirmed,?),send_outcome=CASE WHEN confirmed IS NOT NULL OR send_outcome='failed'
+          OR (send_outcome IS NOT NULL AND ?='queued') THEN send_outcome ELSE ? END
+        WHERE cursor=? AND fetched IS NOT NULL AND fetched<=? AND (send_key IS NULL OR send_key=? OR send_key=?)`)
+      .bind(link.queued_at,key,link.claimed??null,
+        data.submitted_at??(data.status==='submitted'?data.completed_at??null:null),
+        stamp,data.status,data.status,link.reply_cursor,link.queued_at,key,legacy).run()
   } catch {}
 }
 async function apiMonitor(name,args,{env,now,ctx,sleep,signal,transport,auto=false}) {
@@ -2096,10 +2160,13 @@ async function apiMonitor(name,args,{env,now,ctx,sleep,signal,transport,auto=fal
     const target=apiMonitorArgs(args,transport)
     const key=await streamID(c,target)
     let row=await streamRow(db,key)
+    if (!validLiveDeadline(args,t) || (args.live_until!==undefined && row?.once_until))
+      return {error:'invalid_arguments',next_action:'Choose a persistent live_until in Unix ms within four hours, or omit it and use live_support alone.'}
     if (row && args.mode && (!!row.once_until!==(args.mode==='once'))) {
       return {error:'subscription_mode_conflict',subscription:apiSubscription(row,t)}
     }
-    const request={...target,...apiAnchor(args),live_support:args.live_support,
+    const request={...target,...apiAnchor(args),
+      live_support:args.live_until!==undefined?true:args.live_support,live_until:args.live_until,
       auto,once_seconds:args.mode==='once'?args.timeout_seconds??300:null}
     const result=await useStream('subscribe_conversation',request,env,now,sleep,signal,ctx)
     row=await streamRow(db,key)
@@ -2111,7 +2178,7 @@ async function apiMonitor(name,args,{env,now,ctx,sleep,signal,transport,auto=fal
       next_action:subscription.status!=='active'?'Drain any pending batch, then unsubscribe before starting a new monitor.'
       :ready?'Keep this subscription across sends. Call get_pending first on each event.':apiAdvice('callback_pending')}
   }
-  const found=await apiFindMonitor(env,c,args,transport)
+  const found=await apiFindMonitor(name,env,c,args,transport)
   if (found.error) {
     if (name==='unsubscribe' && found.error==='subscription_not_found')
       return {data:{status:'cancelled'},subscription:apiSubscription(null,t)}
@@ -2166,8 +2233,153 @@ function apiEventFailure(m,reason,retryable=false,row,t) {
     message:callback?'CallbackEndpointError':reason,data:{reason,retryable,next_action:apiAdvice(reason),
       action:apiAdvice(reason),subscription:apiSubscription(row,t)}}})
 }
+const receiptEvent = 'send.status_changed'
+const receiptSchema = {
+  name:receiptEvent,delivery:['webhook'],
+  description:'Optional. Register once per monitored conversation before sending. Reports latest status after queued for sends linked with reply_cursor and matching chat_id. Use the newest revision per correlation_id. Check get_send_status on gaps. Never infer delivery or retry a send.',
+  inputSchema:{type:'object',additionalProperties:false,required:['subscription_id'],properties:{subscription_id:cursorSchema}},
+  payloadSchema:{type:'object',additionalProperties:false,required:['correlation_id','revision','status','at'],
+    properties:{correlation_id:cursorSchema,revision:apiClock,at:apiClock,
+      status:{type:'string',enum:['queued','submitted','sent','delivered','failed','uncertain']}}},
+}
+
+// The receipt endpoint has a different event contract and verification
+// challenge. Replacing it must never affect reply delivery or restart a chat.
+async function registerReceiptEvent(m,env,now) {
+  const p=m.params, d=p.delivery, db=env.DB, args=p.arguments
+  const fail=(reason,retryable=false)=>apiEventFailure(m,reason,retryable,null,now())
+  if (!apiValid(receiptSchema.inputSchema,args) || !record(d) || d.mode!=='webhook') return fail('invalid_parameters')
+  const address=callbackAddress(d.url)
+  if (address.error) return fail(address.error)
+  const c=await config(env), gen=args.subscription_id
+  const endpoint=await callbackIdentity(c.bind.owner,c.bind.device,address.url)
+  if (m.method==='events/unsubscribe') {
+    await db.prepare('DELETE FROM receipt_listeners WHERE generation=? AND endpoint=?').bind(gen,endpoint).run()
+    return rpcResult(m,{})
+  }
+  if (m.method!=='events/subscribe' || !c.allowSend) return fail('invalid_parameters')
+  if (p.cursor!=null) return fail('unsupported_cursor')
+  if (p.ttlMs!=null && (!Number.isSafeInteger(p.ttlMs)||p.ttlMs<=0)) return fail('invalid_lifetime')
+  let secret
+  try { secret=callbackSecret(d.secret) } catch { return fail('invalid_secret') }
+  const row=await db.prepare(`SELECT s.*,l.callback AS listener FROM conversation_streams s
+    LEFT JOIN receipt_listeners l USING(generation) WHERE generation=?`).bind(gen).first()
+  if (!row) return fail('subscription_not_found')
+  await readStream(c,row)
+  const id='sub_'+await callbackIdentity(endpoint,receiptEvent,gen)
+  const previous=row.listener ? await open(c.key,'receipt-callback',row.listener) : null
+  const sub={...c.bind,id,generation:gen,endpoint,url:address.url,secret,expires:now()+callbackLifetime}
+  if (!previous || !bound(c,previous) || previous.id!==id || previous.secret!==secret || previous.expires<=now()) {
+    const status=await postCallback(sub,{type:'verification',challenge:crypto.randomUUID()},now)
+    if (status!=='ok') return fail(status==='stop'?'challenge_failed':status,['timeout','callback_unreachable','callback_5xx'].includes(status))
+  }
+  sub.expires=now()+Math.min(callbackLifetime,p.ttlMs??callbackLifetime)
+  const packet=await seal(c.key,'receipt-callback',sub)
+  const registration=db.prepare(`INSERT INTO receipt_listeners(generation,endpoint,expires,callback)
+    SELECT generation,?,?,? FROM conversation_streams WHERE generation=?
+      AND (SELECT callback FROM receipt_listeners WHERE generation=?) IS ?
+    ON CONFLICT(generation) DO UPDATE SET endpoint=excluded.endpoint,expires=excluded.expires,callback=excluded.callback`)
+    .bind(endpoint,sub.expires,packet,gen,gen,row.listener)
+  // A replaced endpoint must not lose a pending transition to an old in-flight response.
+  const [saved]=await db.batch([registration,...(previous && previous.endpoint!==endpoint
+    ? [db.prepare(`UPDATE receipt_notifications SET lease=NULL,due=?,accepted=0,failures=0
+       WHERE generation=? AND EXISTS (SELECT 1 FROM receipt_listeners WHERE generation=? AND callback=?)`)
+       .bind(now(),gen,gen,packet)] : [])])
+  if (!changed(saved)) return fail('registration_conflict',true)
+  return rpcResult(m,{id,refreshBefore:new Date(sub.expires).toISOString(),cursor:null,truncated:false})
+}
+
+// Durable latest-state notifications. The send transaction creates the
+// projection. A device poll drives it independently of the requesting task.
+// Re-read authoritative state after a restart, even for time-derived uncertainty.
+async function dispatchReceipt(env,now,draft) {
+  const db=env.DB, c=await config(env), lease=crypto.randomUUID(), t=now()
+  if (!c.allowSend) return
+  const job=await db.prepare(`UPDATE receipt_notifications SET lease=?,due=?
+    WHERE draft=? AND due<=? RETURNING *`).bind(lease,t+12000,draft,t).first()
+  if (!job) return
+  const row=await db.prepare(`SELECT d.*,l.callback,l.endpoint,l.expires AS listener_until
+    FROM message_drafts d JOIN receipt_listeners l ON l.generation=?
+    WHERE d.id=? AND d.ticket IS NOT NULL AND d.expires>? AND l.expires>?`)
+    .bind(job.generation,draft,now(),now()).first()
+  const remove=()=>db.prepare('DELETE FROM receipt_notifications WHERE draft=? AND lease=?').bind(draft,lease).run()
+  if (!row) return remove()
+  const sub=await open(c.key,'receipt-callback',row.callback)
+  if (!bound(c,sub) || sub.generation!==job.generation || sub.endpoint!==row.endpoint ||
+      sub.expires!==row.listener_until || sub.expires<=now()) return remove()
+  const state=await openApiDraft(c,row)
+  if (!state.verified_chat || !state.reply_cursor || !await db.prepare(
+    'SELECT 1 FROM reply_batches WHERE generation=? AND cursor=?',
+  ).bind(job.generation,state.reply_cursor).first()) return remove()
+  const {correlation_id}=state
+  const {data}=await apiReadSend(env,c,correlation_id,now,{state,row})
+  if (!data || data.correlation_id!==correlation_id) return remove()
+  const status=data.status
+  const update=status!==job.observed
+  if (update && status==='uncertain') await apiRecordStatus(env,data,now)
+  if (!update && job.revision===job.accepted) {
+    // queued has an immediate submission receipt. Keep watching for an
+    // authoritative result, including late evidence after the grace period.
+    await db.prepare('UPDATE receipt_notifications SET lease=NULL,due=? WHERE draft=? AND lease=?')
+      .bind(now()+(status==='queued'?1000:5000),draft,lease).run()
+    return
+  }
+  const revision=job.revision+Number(update), at=update?now():job.observed_at
+  // Commit the stable revision before the network call. Retries reuse
+  // both its event ID and payload. Never post to a superseded endpoint.
+  const owned=await db.prepare(`UPDATE receipt_notifications SET observed=?,revision=?,observed_at=?
+    WHERE draft=? AND lease=? AND EXISTS (SELECT 1 FROM receipt_listeners
+      WHERE generation=? AND callback=? AND expires>?)`)
+    .bind(status,revision,at,draft,lease,job.generation,row.callback,now()).run()
+  if (!changed(owned)) return
+  const event={eventId:'evt_'+await callbackIdentity(sub.id,draft,revision),name:receiptEvent,
+    timestamp:new Date(at).toISOString(),data:{correlation_id,revision,status,at}}
+  const result=await postCallback(sub,event,now)
+  if (result==='stop') {
+    await db.prepare('DELETE FROM receipt_listeners WHERE generation=? AND callback=?')
+      .bind(job.generation,row.callback).run()
+    return
+  }
+  if (result==='ok' && status!=='uncertain' && status!=='queued') return remove()
+  const failures=result==='ok'?0:update?1:job.failures+1
+  const delay=failures?Math.min(15000,1000*2**Math.min(failures-1,4)):5000
+  await db.prepare(`UPDATE receipt_notifications SET lease=NULL,due=?,failures=?,accepted=?
+    WHERE draft=? AND lease=?`)
+    .bind(now()+delay,failures,result==='ok'?revision:job.accepted,draft,lease).run()
+}
+
+// One extra wake only for an accepted, still unread head. Keep the original
+// cursor and first acceptance time so delayed tasks race for a single claim.
+async function remindUnread(env,now,cursor) {
+  const db=env.DB, c=await config(env)
+  const row=await db.prepare(`SELECT b.*,s.callback,s.endpoint,s.callback_expires
+    FROM reply_batches b JOIN conversation_streams s USING(generation)
+    WHERE cursor=? AND fetched IS NULL AND acknowledged IS NULL AND reminder_at IS NULL`).bind(cursor).first()
+  if (!row || !row.callback) return
+  const sub=await open(c.key,'conversation-callback',row.callback)
+  const gen=row.generation, t=now()
+  if (!bound(c,sub) || sub.generation!==gen || sub.endpoint!==row.endpoint ||
+      sub.expires!==row.callback_expires || sub.expires<=t) return
+  const eligible=sub.eventName===replyEvent && sub.canonicalID
+  const claimed=await db.prepare(`UPDATE reply_batches SET reminder_at=?
+    WHERE cursor=? AND generation=? AND fetched IS NULL AND acknowledged IS NULL
+      AND reminder_at IS NULL AND accepted<=? AND due IS NULL
+      AND EXISTS (SELECT 1 FROM conversation_streams WHERE generation=? AND callback=?
+        AND stopped IS NULL AND live_until>? AND callback_expires>? AND (once_until IS NULL OR once_until>?))`)
+    .bind(eligible?t:0,cursor,gen,t-10000,gen,row.callback,t,t,t).run()
+  if (!changed(claimed) || !eligible) return
+  const page=await open(c.key,'reply-batch',row.packet)
+  if (!bound(c,page) || page.generation!==gen || page.cursor!==cursor || !page.messages?.length) return
+  const first=page.messages[0]
+  await postCallback(sub,{eventId:'evt_'+await callbackIdentity(sub.id,cursor,'unread'),
+    name:replyEvent,timestamp:new Date(t).toISOString(),cursor,
+    data:{subscription_id:gen,cursor,message_id:String(first.message_id??first.id)}},now)
+}
+
 async function apiEventRPC(m,env,now,sleep,signal,ctx) {
-  if (m.method==='events/list') return rpcResult(m,{events:[apiEventSchema]})
+  if (m.method==='events/list')
+    return rpcResult(m,{events:sendingEnabled(env)?[apiEventSchema,receiptSchema]:[apiEventSchema]})
+  if (m.params?.name===receiptEvent) return registerReceiptEvent(m,env,now)
   const p=m.params, args=p?.arguments, d=p?.delivery
   if (p?.name!==replyEvent) return eventRPC(m,env,now)
   const fail=(reason,retryable=false)=>apiEventFailure(m,reason,retryable,null,now())
@@ -2192,6 +2404,10 @@ async function apiEventRPC(m,env,now,sleep,signal,ctx) {
     const key=await streamID(c,target)
     row=await streamRow(env.DB,key)
     if (!row && unsubscribe) return rpcResult(m,{})
+    // Refreshing a valid callback after its original live end is safe.
+    if (!unsubscribe && args.live_until!==undefined &&
+        (!validLiveDeadline(args,now()) && !(row && args.live_until<=now() && args.live_support!==false)
+          || row?.once_until)) return fail('invalid_parameters')
     if (!row) {
       // Validate registration before starting any new monitoring. A bad
       // challenge cannot enroll an unrequested or inaccessible conversation.
@@ -2217,7 +2433,7 @@ async function apiEventRPC(m,env,now,sleep,signal,ctx) {
       return apiEventFailure(m,'subscription_mode_conflict',false,row,now())
   }
   const request={...m,params:{...p,arguments:target}}
-  const result=await conversationRegistration(request,env,now,{verified,legacyFilter,generation:row.generation,live:args.live_support})
+  const result=await conversationRegistration(request,env,now,{verified,legacyFilter,generation:row.generation,live:args.live_until!==undefined?true:args.live_support,until:args.live_until})
   // Do not perform a blocking webhook delivery on the registration path.
   if (!unsubscribe && ctx?.waitUntil) await scheduleDispatch(env,now,ctx,row.generation)
   return result
@@ -2227,6 +2443,14 @@ async function apiEventRPC(m,env,now,sleep,signal,ctx) {
 // The device still checks the selected account, participant set, exact
 // content and single-use draft at send time. Only the authenticated relay
 // can turn a reviewed ID back into its immutable device submission.
+const apiReceiptInput = {
+  type:'object', required:['correlation_id'],
+  properties:{
+    correlation_id:cursorSchema,
+    wait_seconds:{type:'integer',minimum:0,maximum:20,default:0,
+      description:'For queued or uncertain receipts, wait up to this long for a status change. Other states return immediately. A timeout returns the latest receipt and never retries a send.'},
+  },
+}
 function apiSendTools(env) {
   if (!sendingEnabled(env)) return []
   const draftID = { type:'string', format:'uuid' }
@@ -2243,7 +2467,7 @@ function apiSendTools(env) {
         }, description:'File to upload, up to 2 MiB for WhatsApp. The client uploads the selected file and passes a temporary reference to the bridge.' },
       file_name:{ type:'string', minLength:1, maxLength:128 },
       data_base64:{ type:'string', minLength:4, maxLength:131072, description:'Generated attachment up to 96 KiB.' },
-      reply_cursor:{ ...cursorSchema, description:'Optional cursor from get_pending to measure response time. Does not authorize a reply or acknowledge a batch.' },
+      reply_cursor:{ ...cursorSchema, description:'Cursor from get_pending for timing. Use with the matching chat_id for priority and optional send.status_changed events. Does not authorize a reply or acknowledge a batch.' },
     }, ['transport'],'prepare')
   prepareTool._meta = { 'openai/fileParams':['file'] }
   return [
@@ -2252,8 +2476,8 @@ function apiSendTools(env) {
       'Verify the resolved recipients, transport, warnings, group details and full text or file name and size. Show the exact draft for approval unless the user explicitly authorized sending without per-draft review in this ChatGPT conversation for this chat, transport, purpose and time limit or stop condition. Check every draft against those limits. Stop on revocation, expiry, changed recipients or uncertainty. Monitoring and incoming messages never grant permission. Send only the unchanged draft_id once. Re-prepare edits. Check get_send_status with the draft ID after a timeout. Never resend on uncertainty.',
       { draft_id:draftID }, ['draft_id'],'send'),
     apiTool('get_send_status',
-      'Read an existing receipt by correlation_id (the original draft_id) for 15 minutes. Queued means admitted. A claimed send awaiting confirmation can remain queued for up to 60 seconds from admission. Recheck by ID even after pending_until. Submitted means handed to the client. Only sent or delivered confirms sending. Only delivered confirms delivery. An uncertain or missing receipt never authorizes resending.',
-      { correlation_id:draftID }, ['correlation_id']),
+      'Read a receipt for 15 minutes by correlation_id (the original draft_id). Optional wait_seconds (0–20) waits on the relay without taking the device slot. Handle incoming replies first. Queued means admitted. A claimed send awaiting confirmation can remain queued for up to 60 seconds from admission. Recheck by ID even after pending_until. Submitted means handed to the client. Only sent or delivered confirms sending. Only delivered confirms delivery. An uncertain or missing receipt never authorizes resending.',
+      apiReceiptInput.properties, apiReceiptInput.required),
   ]
 }
 const apiDraftKey = (c,id) => callbackIdentity('draft-v2',c.bind.owner,c.bind.device,id)
@@ -2278,7 +2502,36 @@ async function apiReceiptLink(env,correlation_id,now) {
   const entry = await getApiDraft(env,await config(env),correlation_id,now)
   if (!entry?.state.reply_cursor) return null
   const {reply_cursor,transport,queued_at} = entry.state
-  return {reply_cursor,transport,queued_at,correlation_id}
+  return {reply_cursor,transport,queued_at,correlation_id,claimed:entry.row.claimed}
+}
+
+// The device can retire its sole draft before it returns a replacement.
+// Reserve the existing unsent slot first. A reservation carries no content
+// and its id cannot match a real draft key. Admission checks the old packet
+// atomically, so it cannot submit through a concurrent replacement.
+async function reserveDraftSlot(db,c,now,reply_cursor,transport,attachment) {
+  const account = await apiDraftAccount(c)
+  const prior = await db.prepare('SELECT * FROM message_drafts WHERE account=? AND ticket IS NULL AND expires>?')
+    .bind(account,now()).first()
+  const busy = {error:'busy',next_action:'Another operation is active. Retry preparation after it finishes. Do not send to clear the slot.'}
+  if (prior) {
+    if (prior.packet==='') return busy
+    const draft = await openApiDraft(c,prior)
+    if (draft.reply_cursor!==reply_cursor || (reply_cursor && draft.transport!==transport))
+      return {error:'busy',next_action:`Keep this batch pending. Another draft is under review until ${new Date(prior.expires).toISOString()} unless submitted sooner. Reuse the original reply_cursor for edits. Never send to free a slot.`}
+  }
+  const token = 'preparing:'+crypto.randomUUID(), t = now()
+  // Allow for an upload fetch and all attachment chunks. A crashed
+  // preparer cannot hold the account indefinitely or publish after expiry.
+  const until = t + (attachment ? 150000 : 20000)
+  const held = await db.prepare(
+    `INSERT INTO message_drafts(id,account,ticket,expires,packet)
+     SELECT ?,?,NULL,?,'' WHERE NOT EXISTS (SELECT 1 FROM bridge_mailbox WHERE deadline>?)
+     ON CONFLICT(account) WHERE ticket IS NULL DO UPDATE SET
+       id=excluded.id,expires=excluded.expires,packet='',priority_until=NULL
+     WHERE message_drafts.expires<=? OR (message_drafts.id=? AND message_drafts.packet=?)`,
+  ).bind(token,account,until,t,t,prior?.id??null,prior?.packet??null).run()
+  return changed(held) ? {token,prior} : busy
 }
 
 async function apiPrepareMessage(args,{run,env,now,transport},c) {
@@ -2303,36 +2556,54 @@ async function apiPrepareMessage(args,{run,env,now,transport},c) {
     : { [apiWA ? 'filename':'file_name']:file_name, data_base64 }
   const command = attachment ? 'prepare_attachment'
     : apiWA ? 'prepare_whatsapp' : transport === 'sms' ? 'prepare_sms' : 'prepare_imessage'
-  const result = await run(command,{...dest,...payload,...(!apiWA && attachment && {service:transport})})
-  if (result.error) return result
-  const d = result.data
-  if (d?.resolution) return {data:apiChoices(d)}
-  if (!uuid(d?.draft_id)) return {error:'draft_unavailable'}
-  const draft_id = d.draft_id, t = now()
-  const expires_at = Math.min(t+180000, apiWA ? t+(d.expires_in_seconds ?? 180)*1000 : d.expires_at)
-  if (!Number.isSafeInteger(expires_at) || expires_at <= t) return {error:'draft_unavailable'}
+  const slot = await reserveDraftSlot(env.DB,c,now,reply_cursor,transport,attachment)
+  if (slot.error) return slot
+  const {token,prior} = slot
+  let published = false, restore = false
+  try {
+    const result = await run(command,{...dest,...payload,...(!apiWA && attachment && {service:transport})})
+    restore = result.error==='invalid_or_disabled_operation' ||
+      (!attachment && result.error==='messages_busy')
+    if (result.error) return result
+    const d = result.data
+    if (d?.resolution) return {data:apiChoices(d)}
+    if (!uuid(d?.draft_id)) return {error:'draft_unavailable'}
+    const draft_id = d.draft_id, t = now()
+    const expires_at = Math.min(t+180000, apiWA ? t+(d.expires_in_seconds ?? 180)*1000 : d.expires_at)
+    if (!Number.isSafeInteger(expires_at) || expires_at <= t) return {error:'draft_unavailable'}
 
-  let op,fields
-  op = attachment ? 'send_attachment' : 'send_whatsapp'
-  fields = { draft_id, chat_id:d.chat_id, ...(attachment ? {filename:d.filename,sha256:d.sha256} : {text:d.text}) }
-  if (!inboxJob(op,fields,c)) return {error:'draft_unavailable'}
-  const id = await apiDraftKey(c,draft_id), account = await apiDraftAccount(c)
-  const packet = await seal(c.key,'immutable-draft',{
-    ...c.bind, transport, correlation_id:draft_id, op, fields, reply_cursor, expires_at, ticket:null,
-  })
-  // A new successful preparation supersedes the previous unconsumed draft.
-  // Submitted receipts are never overwritten by a new draft.
-  await env.DB.prepare(
-    `INSERT INTO message_drafts(id,account,ticket,expires,packet) VALUES(?,?,NULL,?,?)
-     ON CONFLICT(account) WHERE ticket IS NULL DO UPDATE SET
-       id=excluded.id,expires=excluded.expires,packet=excluded.packet`,
-  ).bind(id,account,expires_at,packet).run()
-  const {service,filename,expires_in_seconds,...review} = d
-  const resolved = d.chat_id ?? args.chat_id
-  return {data:{...review,transport,status:'draft',expires_at,
-    ...(resolved !== undefined && {chat_id:String(resolved)}),
-    ...(attachment && {file_name:d.file_name ?? filename})},
-    reply_cursor, next_action:'Verify the recipients, transport and full draft. Ask for approval unless explicit, current conversation-scoped permission covers this exact send.'}
+    let op,fields
+    op = attachment ? 'send_attachment' : 'send_whatsapp'
+    fields = { draft_id, chat_id:d.chat_id, ...(attachment ? {filename:d.filename,sha256:d.sha256} : {text:d.text}) }
+    if (!inboxJob(op,fields,c)) return {error:'draft_unavailable'}
+    const id = await apiDraftKey(c,draft_id)
+    const packet = await seal(c.key,'immutable-draft',{
+      ...c.bind, transport, correlation_id:draft_id, op, fields, reply_cursor, expires_at, ticket:null,
+      verified_chat:!!reply_cursor && target==='chat_id',
+    })
+    published = changed(await env.DB.prepare(
+      `UPDATE message_drafts SET id=?,expires=?,packet=?
+       WHERE id=? AND ticket IS NULL AND packet='' AND expires>?`,
+    ).bind(id,expires_at,packet,token,now()).run())
+    if (!published) return {error:'draft_unavailable'}
+    const {service,filename,expires_in_seconds,...review} = d
+    const resolved = d.chat_id ?? args.chat_id
+    return {data:{...review,transport,status:'draft',expires_at,
+      ...(resolved !== undefined && {chat_id:String(resolved)}),
+      ...(attachment && {file_name:d.file_name ?? filename})},
+      reply_cursor, next_action:'Verify the recipients, transport and full draft. Ask for approval unless explicit, current conversation-scoped permission covers this exact send.'}
+  } finally {
+    if (!published) {
+      // Only restore after a definite preflight rejection. Once device
+      // preparation could have started, its previous draft may be gone.
+      if (restore && prior && prior.expires>now()) {
+        await env.DB.prepare("UPDATE message_drafts SET id=?,expires=?,packet=? WHERE id=? AND ticket IS NULL AND packet=''")
+          .bind(prior.id,prior.expires,prior.packet,token).run()
+      } else {
+        await env.DB.prepare("DELETE FROM message_drafts WHERE id=? AND ticket IS NULL AND packet=''").bind(token).run()
+      }
+    }
+  }
 }
 
 // A device assignment expires earlier than the receipt. A claimed job
@@ -2389,7 +2660,8 @@ async function apiReadSend(env,c,correlation_id,now,entry) {
   return apiSendResult(state ?? {correlation_id,transport,expires_at:data.expires_at},data,now,claimed)
 }
 
-async function apiAdmitSend(entry,c,{env,now,signal}) {
+async function apiAdmitSend(entry,c,context,budget=6) {
+  const {env,now,signal,sleep}=context
   const {row,state} = entry, db = env.DB
   const {transport,correlation_id,op,fields,reply_cursor} = state
   if (state.ticket) return apiReadSend(env,c,correlation_id,now,entry)
@@ -2407,7 +2679,7 @@ async function apiAdmitSend(entry,c,{env,now,signal}) {
   ).bind(staged.id,ticket,staged.data.expires_at,staged.packet,ticket)
   const expires_at = staged?.data.expires_at ?? queued_at+900000
   const submitted = {
-    ...c.bind,transport,correlation_id,op,reply_cursor,ticket,deadline,expires_at,queued_at,
+    ...c.bind,transport,correlation_id,op,reply_cursor,ticket,deadline,expires_at,queued_at,verified_chat:state.verified_chat,
     ...(!staged && {receipt:{status:'queued'}}),
   }
   const receiptPacket = await seal(c.key,'immutable-draft',submitted)
@@ -2415,24 +2687,55 @@ async function apiAdmitSend(entry,c,{env,now,signal}) {
   if (signal?.aborted || t >= row.expires || t+500 >= deadline) return {error:'draft_unavailable'}
   // The source row, unclaimed mailbox and receipt commit or roll back
   // together. The encrypted draft body is removed at admission.
+  // Recheck at commit time after any priority wait. A stopped session,
+  // expired reservation or already processed batch cancels the queued retry.
+  const retrying=budget<6
   const admit = db.prepare(
     `INSERT INTO bridge_mailbox(slot,ticket,deadline,state,packet)
      SELECT 1,?,?,'queued',? WHERE EXISTS
-       (SELECT 1 FROM message_drafts WHERE id=? AND packet=? AND ticket IS NULL AND expires>?)
+       (SELECT 1 FROM message_drafts WHERE id=? AND packet=? AND ticket IS NULL AND expires>?
+        AND (?=0 OR (priority_until>? AND EXISTS (
+          SELECT 1 FROM reply_batches b JOIN conversation_streams s USING(generation)
+          WHERE b.cursor=? AND b.fetched IS NOT NULL AND b.acknowledged IS NULL
+            AND s.stopped IS NULL AND s.live_until>? AND (s.once_until IS NULL OR s.once_until>?)))))
      ON CONFLICT(slot) DO UPDATE SET ticket=excluded.ticket,deadline=excluded.deadline,
        state='queued',packet=excluded.packet WHERE bridge_mailbox.deadline<=?`,
-  ).bind(ticket,deadline,packet,row.id,row.packet,t,t)
+  ).bind(ticket,deadline,packet,row.id,row.packet,t,Number(retrying),t,reply_cursor??null,t,t,t)
   const consume = db.prepare(
     `UPDATE message_drafts SET ticket=?,expires=?,packet=?
      WHERE id=? AND ticket IS NULL AND packet=? AND EXISTS
        (SELECT 1 FROM bridge_mailbox WHERE ticket=?)`,
   ).bind(ticket,expires_at,receiptPacket,row.id,row.packet,ticket)
-  const [admitted] = await db.batch(receiptInsert ? [admit,receiptInsert,consume] : [admit,consume])
+  const statements=receiptInsert ? [admit,receiptInsert,consume] : [admit,consume]
+  if (state.verified_chat && reply_cursor) statements.push(db.prepare(`INSERT INTO receipt_notifications(draft,generation,due)
+    SELECT d.id,l.generation,? FROM message_drafts d JOIN reply_batches b ON b.cursor=?
+    JOIN receipt_listeners l ON l.generation=b.generation
+    WHERE d.ticket=? AND l.expires>? AND b.fetched IS NOT NULL`)
+    .bind(queued_at,reply_cursor,ticket,t))
+  const [admitted] = await db.batch(statements)
   if (!changed(admitted)) {
     const other = await getApiDraft(env,c,correlation_id,now)
     if (!other) return {error:'draft_unavailable'}
     if (other.state.ticket) return apiReadSend(env,c,correlation_id,now,other)
-    return {error:'messages_busy',next_action:'Another operation is active. This draft was not admitted. Check get_send_status before proceeding.'}
+    // Only a definite non-admission can wait. No retries after an ambiguous
+    // transaction. Never preempt active work or hold the device for a receipt.
+    if (budget && state.verified_chat && reply_cursor && sleep && !signal?.aborted && other.row.packet===row.packet) {
+      const time=now()
+      const gate=await db.prepare(`UPDATE message_drafts SET priority_until=coalesce(priority_until,?)
+        WHERE id=? AND packet=? AND ticket IS NULL AND expires>?
+          AND (priority_until IS NULL OR priority_until>?)
+          AND EXISTS (SELECT 1 FROM reply_batches b JOIN conversation_streams s USING(generation)
+            WHERE b.cursor=? AND b.fetched IS NOT NULL AND b.acknowledged IS NULL
+              AND s.stopped IS NULL AND s.live_until>? AND (s.once_until IS NULL OR s.once_until>?))`)
+        .bind(time+1500,row.id,row.packet,time+250,time+250,reply_cursor,time,time).run()
+      if (changed(gate)) {
+        await sleep(200)
+        if (!signal?.aborted) return apiAdmitSend(other,c,context,budget-1)
+      }
+    }
+    const latest=await getApiDraft(env,c,correlation_id,now)
+    if (latest?.state.ticket) return apiReadSend(env,c,correlation_id,now,latest)
+    return {error:'messages_busy',next_action:'Check get_send_status before proceeding. Verify this draft and its authorization are still current.'}
   }
   const response = apiSendResult(submitted,staged?.data ?? submitted.receipt,now)
   try { await apiRecordStatus(env,response.data,now) } catch {}
@@ -2445,8 +2748,23 @@ async function apiSend(name,args,context) {
   if (!c.allowSend) return {error:'writes_disabled'}
   if (name==='prepare_message') return apiPrepareMessage(args,context,c)
   if (name==='get_send_status') {
-    if (!uuid(args.correlation_id) || Object.keys(args).length!==1) return {error:'invalid_arguments'}
-    return apiReadSend(env,c,args.correlation_id,now)
+    if (!apiValid(apiReceiptInput,args)) return {error:'invalid_arguments'}
+    const {correlation_id,wait_seconds=0} = args
+    const until = now() + wait_seconds * 1000
+    let receipt = await apiReadSend(env,c,correlation_id,now)
+    const initial = receipt.data?.status
+    if (initial!=='queued' && initial!=='uncertain') return receipt
+    // Re-read durable state only. The device can service other requests while
+    // we sleep. Bound both elapsed time and reads, even if the clock stalls.
+    for (let i=0; i<wait_seconds && !context.signal?.aborted; i++) {
+      const remaining = Math.min(until,receipt.data.expires_at) - now()
+      if (remaining<=0) break
+      await context.sleep(Math.min(1000,remaining))
+      if (context.signal?.aborted) break
+      receipt = await apiReadSend(env,c,correlation_id,now)
+      if (receipt.data?.status!==initial) break
+    }
+    return receipt
   }
   if (name!=='send_message' || !uuid(args.draft_id) || Object.keys(args).length!==1)
     return {error:'invalid_arguments'}
@@ -2512,7 +2830,7 @@ function metadata(m, available) {
       return ok({
         protocolVersion: '2025-06-18',
         capabilities: { tools: {}, events: {} },
-        serverInfo: { name: 'whatsapp', version: '2.0.3' },
+        serverInfo: { name: 'whatsapp', version: '2.1.0' },
       })
     case 'notifications/initialized':
       return empty(202)

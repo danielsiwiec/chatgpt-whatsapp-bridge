@@ -40,7 +40,7 @@ Ask “Follow this conversation about my booking for 30 minutes. Alert me to eac
 
 Register `reply.received` once with the chat ID and transport. For a monitor already created with `subscribe`, register its `data.event.arguments` containing the stable `subscription_id`. The host supplies the callback. For live support, use the event’s `data.cursor` to claim the batch and `data.message_id` to identify its first message. Handle pending messages in order and [acknowledge each fetched batch](docs/tools.md#handle-replies-before-housekeeping) after processing it. On request, stop collection and clear queued copies with `unsubscribe`.
 
-Live support prioritizes a chat for 30 minutes and targets detection within three seconds. A running client can wait 15–30 seconds for a fallback check. [Latency diagnostics](docs/tools.md#live-support-and-timing) include per-stage p50 and p95 values. Phone arrival time is unavailable. Device sync and ChatGPT task scheduling can delay responses.
+Live support targets detection within three seconds. Choose 30 minutes with `live_support` or set `live_until` up to four hours ahead. An unread live batch can trigger one reminder after ten seconds. A running client can wait 15–30 seconds for a fallback check. [Latency diagnostics](docs/tools.md#live-support-and-timing) include per-stage p50 and p95 values. Phone arrival time is unavailable. Device sync and ChatGPT task scheduling can delay responses.
 
 The bridge runs [one foreground device job at a time](docs/tools.md#concurrent-requests). Routine reads can wait up to four seconds for a free slot. Waiting for a reply leaves the slot available for sending.
 
@@ -64,7 +64,7 @@ By default, show the resolved recipients, transport and full text or file detail
 
 Confirm unsaved profile warnings and masked destination hints. Groups require a selected chat ID. Review the group name and member count. The Mac rechecks the account, destination and synced roster. [Attachments](docs/tools.md#attachments) support PDF, JPEG, PNG and plain text up to 2 MiB.
 
-The immutable draft expires after three minutes. Call `send_message` with only its `draft_id`. Use `get_send_status` with that ID as `correlation_id` to [check the asynchronous receipt](docs/tools.md#submission-receipts). A queued job does not prove delivery. Never retry an uncertain send automatically. The bridge cannot verify what the person saw or approved in ChatGPT. Leave sending disabled if you need an independent approval step.
+The immutable draft expires after three minutes. Call `send_message` with only its `draft_id`. Use `get_send_status` with that ID as `correlation_id` to [check the asynchronous receipt](docs/tools.md#submission-receipts). A status check can wait up to 20 seconds. Hosts can also register `send.status_changed` for linked chat replies. A queued job does not prove delivery. Never retry an uncertain send automatically. The bridge cannot verify what the person saw or approved in ChatGPT. Leave sending disabled if you need an independent approval step.
 
 ## Source map
 

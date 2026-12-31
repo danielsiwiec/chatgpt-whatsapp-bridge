@@ -12,6 +12,7 @@ sql.exec(readFileSync(new URL('drizzle/0001_watches.sql', import.meta.url), 'utf
 sql.exec(readFileSync(new URL('drizzle/0002_registration.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0003_conversations.sql', import.meta.url), 'utf8'))
 sql.exec(readFileSync(new URL('drizzle/0004_unified.sql', import.meta.url), 'utf8'))
+sql.exec(readFileSync(new URL('drizzle/0005_support.sql', import.meta.url), 'utf8'))
 const mailbox = () => sql.prepare('SELECT * FROM bridge_mailbox').get()
 const owner = 'fixture-owner-091'
 const device = randomUUID()
@@ -171,7 +172,7 @@ const ticket = {chat_id:id,after_message_id:'out1',cursor:7,account_tag:'1'.repe
 assert.equal((await request('/',undefined,owner)).status,200)
 await check(request('/',undefined,'other'),403)
 await check(request('/mcp',undefined,owner),405)
-assert.equal((await rpc('initialize',{})).serverInfo.version,'2.0.3')
+assert.equal((await rpc('initialize',{})).serverInfo.version,'2.1.0')
 assert.equal((await rpc('tools/list',{})).tools.length,14)
 const published = (await rpc('tools/list',{},'',sending)).tools
 assert.equal(published.length,19)

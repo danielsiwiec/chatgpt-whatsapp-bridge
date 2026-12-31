@@ -78,7 +78,7 @@ function verify(request, receiver, id) {
   assert.equal(headers['webhook-signature'], 'v1,' + mac)
 }
 function runtime() {
-  return runInNewContext(source + '\n;({createRelay,config,seal,open,dispatchConversation,apiPercentiles,admitJob})', {
+  return runInNewContext(source + '\n;({createRelay,config,seal,open,dispatchConversation,apiPercentiles,admitJob,dispatchReceipt,remindUnread})', {
     Request, Response, Headers, URL, TextEncoder, TextDecoder, AbortController,
     crypto, btoa, atob, setTimeout, clearTimeout, fetch: fakeFetch,
   })
@@ -276,7 +276,7 @@ const transport=whatsapp?'whatsapp':'sms'
 const target={chat_id:String(live.chat_id),transport}
 const name='reply.received'
 const eventsList=(await rpc('events/list')).result.events
-assert.deepEqual(eventsList.map(e=>e.name),[name])
+assert.deepEqual(eventsList.map(e=>e.name),[name,'send.status_changed'])
 assert.doesNotMatch(JSON.stringify(eventsList),/watch_id/)
 assert.deepEqual(eventsList[0].payloadSchema.required,['subscription_id','cursor','message_id'])
 for (const field of ['chat_id','subscription_id','transport']) assert.ok(eventsList[0].inputSchema.properties[field])
@@ -366,6 +366,39 @@ assert.deepEqual(notifiedNext.event.data,{
 assert.equal(batches(gen)[1].first_post,t)
 assert.equal(batches(gen)[1].accepted,t)
 assert.ok(!notifiedNext.body.includes('private reply'))
+// A second selector on get_pending cross-checks the same generation before
+// any page claim. A stale ID never falls through to a valid chat selector.
+{
+  const both={...byID,...target}
+  for (const selector of [target,byID,both,{...byID,chat_id:live.chat_id}]) {
+    const check=await request('get_pending',{...selector,status_only:true})
+    assert.equal(check.transport,transport)
+    assert.equal(check.data.subscription_id,gen)
+    assert.equal(check.data.chat_id,target.chat_id)
+    assert.equal(check.data.pending,true)
+  }
+  await request('get_pending',{},'subscription_required')
+  await request('get_pending',{...target,...missing},'subscription_not_found')
+  await request('get_pending',{...both,subscription_id:'bad'},'invalid_arguments')
+  await request('get_pending',{...both,chat_id:whatsapp?'bad.id':'07'},'invalid_arguments')
+  const conflicts=[{...both,chat_id:whatsapp?'WA_fixture':8}]
+  if (!whatsapp) {
+    // This chat has only an SMS subscription. Missing transport defaults
+    // to iMessage for chat-only lookups, but is inferred from a subscription.
+    await request('get_pending',{chat_id:live.chat_id},'subscription_not_found')
+    await request('get_pending',{...byID,transport:'imessage'},'subscription_not_found')
+    conflicts.push({...both,transport:'imessage'})
+  }
+  for (const selector of conflicts) {
+    const result=await request('get_pending',{...selector,event_cursor:sent.event.cursor},'subscription_mismatch')
+    assert.deepEqual(result.data,{})
+    assert.equal(result.subscription.subscription_id,undefined)
+    assert.match(result.next_action,/matching identifiers/)
+  }
+  await request('unsubscribe',both,'subscription_required')
+  await request('acknowledge',{...both,cursor:sent.event.cursor},'subscription_required')
+  assert.ok(batches(gen).every(b=>b.fetched==null && b.acknowledged==null))
+}
 t+=63000
 const later=await pending({event_cursor:notifiedNext.event.data.cursor})
 assert.equal(later.earlier_cursor,sent.event.data.cursor)
@@ -374,7 +407,8 @@ assert.ok(batches(gen).every(b=>b.fetched==null))
 await request('acknowledge',{...byID,cursor:notifiedNext.event.data.cursor},'invalid_cursor')
 const started=t+=123000
 t+=200
-const attempts=await Promise.all([0,1].map(()=>pending({event_cursor:sent.event.cursor,task_started_at:started})))
+const attempts=await Promise.all([target,{chat_id:live.chat_id}].map(selector=>
+  pending({...selector,event_cursor:sent.event.cursor,task_started_at:started})))
 assert.equal(attempts.filter(item=>item.already_claimed).length,1)
 const head=attempts.find(item=>!item.already_claimed)
 assert.equal(head.messages.length,1)
@@ -391,16 +425,17 @@ assert.equal((await status()).latency.stages.phone_ingress_to_detection.n,0)
 assert.equal((await status()).latency.stages.source_to_detection.p50_ms,1000)
 // Exercise MCP preparation, ID-only submission, device confirmation and
 // receipt lookup. Link timing only when replying to an already fetched page.
-async function sendFixture(id,reply_cursor) {
+async function sendFixture(id,reply_cursor,options={}) {
   const wa = transport === 'whatsapp'
   const draft_id = randomUUID(), text = 'Synthetic support answer', recipient = '+12025550123'
   const target = wa ? {chat_id:live.chat_id} : {recipient}
   const payload = {draft_id,...target,text}
-  const args = {transport,...target,text,reply_cursor}
+  const selector=options.contact && wa ? {contact:'Alex'} : options.chat ? {chat_id:live.chat_id} : target
+  const args = {transport,...selector,text,reply_cursor}
   duringWait = async () => {
     const job = await poll()
     assert.equal(job.op,wa ? 'prepare_whatsapp' : 'sms_draft')
-    assert.deepEqual({...job.args},{...target,text})
+    assert.deepEqual({...job.args},{...selector,text})
     const data = {...payload,...(wa
       ? {confirmation_name:'Alex',expires_in_seconds:180}
       : {expires_at:t+180000})}
@@ -410,6 +445,13 @@ async function sendFixture(id,reply_cursor) {
   assert.equal(draft.data.draft_id,draft_id)
   assert.equal(draft.data.status,'draft')
   await request('send_message',{draft_id,text:'Changed'},'invalid_arguments')
+  if (options.beforeSend) await options.beforeSend(draft_id)
+  if (options.stop) {
+    await request('send_message',{draft_id},'busy')
+    assert.equal((await request('get_send_status',{correlation_id:draft_id})).data.status,'draft')
+    assert.equal(sql.prepare('SELECT count(*) AS n FROM '+prefix+'_mailbox').get().n,0)
+    return draft_id
+  }
   const queued = await request('send_message',{draft_id})
   assert.equal(queued.data.status,'queued')
   assert.equal(queued.data.correlation_id,draft_id)
@@ -419,6 +461,7 @@ async function sendFixture(id,reply_cursor) {
   assert.deepEqual({...sendJob.args},payload)
   const message_id = wa ? 'outgoing.'+id : id
   const data = wa ? {draft_id,...target,status:'submitted',message_id} : {status:'sent',message_id}
+  if (options.delay) await options.delay(draft_id,sendJob)
   assert.equal(await finish(sendJob,{data}),204)
   const receipt = await request('get_send_status',{correlation_id:draft_id})
   assert.equal(receipt.data.status,'sent')
@@ -430,6 +473,7 @@ async function sendFixture(id,reply_cursor) {
     assert.ok(receipt.data.timing.send_confirmed_at>=receipt.data.timing.send_submitted_at)
   }
   assert.equal((await request('send_message',{draft_id})).data.status,'sent')
+  return draft_id
 }
 await sendFixture(701,head.cursor)
 
@@ -501,9 +545,13 @@ assert.equal((await status()).latency.stages.detection_to_event.n,3)
     assert.equal(await finish(await collect(row),page(row,items)),204)
     row+=items.length
     await drain()
-    assert.equal(events.length,initial+i+1)
+    const unique=new Set(events.slice(initial).map(e=>e.event.data.cursor))
+    assert.equal(unique.size,i+1)
   }
-  const burst=events.slice(initial).map(e=>e.event.data)
+  const wakes=events.slice(initial).map(e=>e.event.data)
+  assert.equal(wakes.length,count+1)
+  assert.equal(wakes.filter(d=>d.cursor===wakes[0].cursor).length,2)
+  const burst=Array.from(new Map(wakes.map(d=>[d.cursor,d])).values())
   assert.equal(new Set(burst.map(d=>d.cursor)).size,count)
   t+=186000
   assert.equal((await pending({event_cursor:burst.at(-1).cursor})).earlier_cursor,burst[0].cursor)
@@ -581,5 +629,219 @@ await drain()
   assert.equal(await finish(claimed,{data}),409)
   assert.equal(await status(),whatsapp?'sent':'submitted')
 }
+// Synthetic host contract only. The fixture provides a separate executor
+// and simulated clock. It does not measure or guarantee host scheduling.
+{
+  const delivery=receiver()
+  pin=live
+  const registration=(await register(delivery,direct)).result
+  await drain()
+  const saveStart=t, saveGate=Promise.withResolvers(), wake=Promise.withResolvers()
+  let saved=false
+  const foreground=saveGate.promise.then(()=>{ saved=true; return t-saveStart })
+  const handler=wake.promise.then(async ({subscription_id,cursor,message_id})=>{
+    const task_started_at=t
+    t+=120 // synthetic request transit after the worker starts
+    const claim=async args=>(await request('get_pending',{subscription_id,task_started_at,...args})).data
+    const claims=await Promise.all([
+      claim({event_cursor:cursor}),claim({event_cursor:cursor}),claim({wait_seconds:20}),
+    ])
+    assert.equal(claims.filter(x=>x.already_claimed).length,2)
+    const owner=claims.find(x=>!x.already_claimed)
+    assert.equal(owner.cursor,cursor)
+    assert.deepEqual(owner.messages.map(m=>m.message_id),[message_id])
+    const timing=owner.timing
+    assert.equal(timing.task_started_at,task_started_at)
+    assert.ok(timing.webhook_accepted_at<task_started_at)
+    assert.ok(task_started_at<timing.first_read_at)
+    assert.ok(timing.first_read_at-timing.webhook_accepted_at<5000)
+    assert.equal(saved,false)
+    await sendFixture(703,owner.cursor)
+    const ack=await request('acknowledge',{subscription_id,cursor:owner.cursor})
+    assert.equal(ack.data.repeated,false)
+    assert.equal(ack.data.more_pending,false)
+    assert.equal((await claim({event_cursor:cursor})).already_handled,true)
+  })
+
+  t+=1000
+  assert.equal(await finish(await collect(100),page(100,[message(101,200)])),204)
+  await drain()
+  const event=events.at(-1)
+  verify(event,delivery,registration.id)
+  assert.equal(event.event.name,'reply.received')
+  const {subscription_id}=event.event.data
+  assert.notEqual(subscription_id,gen)
+  assert.equal(batches(subscription_id)[0].accepted,t)
+  t+=750 // simulated independent dispatch after callback acceptance
+  wake.resolve(event.event.data)
+  await handler
+  assert.equal(saved,false)
+  assert.ok(t-saveStart<90000)
+  t=saveStart+90000
+  saveGate.resolve()
+  assert.equal(await foreground,90000)
+  assert.equal(saved,true)
+  await request('unsubscribe',{subscription_id})
+  await drain()
+}
+// Full MCP route with a synthetic owner, sealed mailbox and mocked webhooks.
+// A fixed end time survives duplicate subscription calls and callback renewal.
+{
+  const delivery=receiver(), receipts=receiver()
+  pin=live
+  const end=t+2*60*60*1000
+  const watch=await request('subscribe',{...target,live_until:end})
+  const id=watch.data.subscription_id, selector={subscription_id:id}
+  const health=async()=>request('get_pending',{...selector,status_only:true})
+  assert.equal(watch.subscription.live_until,end)
+  assert.equal((await request('subscribe',{...target,live_until:end})).data.subscription_id,id)
+  for (const extra of [{live_until:t-1},{live_until:end,live_support:false},
+      {live_until:end,mode:'once'},{live_until:t+5*60*60*1000}])
+    await request('subscribe',{...target,...extra},'invalid_arguments')
+  const handler=(await register(delivery,selector)).result
+  const notice=(delivery,options={},method='events/subscribe')=>rpc(method,{
+    name:'send.status_changed',arguments:selector,delivery,...options,
+  })
+  assert.equal((await notice(receipts,{arguments:{subscription_id:randomUUID()}})).error.data.reason,'subscription_not_found')
+  assert.equal((await notice(receipts,{ttlMs:0})).error.data.reason,'invalid_lifetime')
+  const registered=(await notice(receipts)).result
+  assert.notEqual(handler.id,registered.id)
+  verify(events.at(-1),receipts,registered.id)
+  const count=events.length
+  assert.equal((await notice(receipts)).result.id,registered.id)
+  assert.equal(events.length,count)
+  mode=503
+  assert.equal((await notice(receiver())).error.data.retryable,true)
+  mode=200
+  t+=31*60*1000
+  await register(delivery,selector)
+  assert.equal((await health()).subscription.live_until,end)
+  assert.equal(await finish(await collect(100),page(100,[message(101,100)])),204)
+  await drain()
+  const first=events.at(-1).event
+  const cursor=first.data.cursor
+  const accepted=t
+  t+=10001
+  const late=await health()
+  assert.equal(late.data.latency.overdue_unread,1)
+  assert.equal(late.data.latency.oldest_unread_ms,10001)
+  assert.equal(late.data.latency.last_incoming_at,accepted)
+  // A real device poll starts recovery independently of any host fetch.
+  assert.equal(await finish(await collect(101),page(101,[])),204)
+  await drain()
+  const reminder=events.at(-1)
+  verify(reminder,delivery,handler.id)
+  assert.notEqual(reminder.event.eventId,first.eventId)
+  assert.deepEqual(reminder.event.data,first.data)
+  const alerted=events.length
+  await api.remindUnread(env,now,cursor)
+  assert.equal(events.length,alerted)
+  assert.equal((await health()).data.latency.unread_reminders,1)
+  const claim=()=>request('get_pending',{...selector,event_cursor:cursor})
+  const owners=await Promise.all([claim(),claim()])
+  assert.equal(owners.filter(r=>r.data.already_claimed).length,1)
+  assert.equal((await health()).data.latency.overdue_unread,0)
+  const pending=()=>sql.prepare('SELECT * FROM receipt_notifications WHERE generation=?').get(id)
+  const beforeSend=async()=>{
+    // Busy at admission. The unrelated operation finishes during the
+    // brief priority window without being interrupted or replaced.
+    const ticket=randomUUID()
+    sql.prepare('INSERT INTO '+prefix+"_mailbox VALUES(1,?,?,'claimed','')").run(ticket,t+9000)
+    duringWait=async()=>{
+      assert.equal(sql.prepare('SELECT ticket FROM '+prefix+'_mailbox').get().ticket,ticket)
+      assert.ok(sql.prepare('SELECT priority_until FROM message_drafts WHERE ticket IS NULL').get().priority_until>t)
+      sql.prepare('DELETE FROM '+prefix+'_mailbox WHERE ticket=?').run(ticket)
+    }
+  }
+  const delay=async (draft_id,job)=>{
+    await drain()
+    const draft=pending().draft
+    const before=events.length
+    // Uncertain after grace. Retry the same signed event, never the send.
+    t+=60001
+    mode=503
+    await Promise.all([api.dispatchReceipt(env,now,draft),api.dispatchReceipt(env,now,draft)])
+    assert.equal(events.length,before+1)
+    const uncertain=events.at(-1)
+    verify(uncertain,receipts,registered.id)
+    assert.equal(uncertain.event.name,'send.status_changed')
+    assert.deepEqual(uncertain.event.data,{correlation_id:draft_id,status:'uncertain',revision:1,at:t})
+    t+=1001
+    mode=200
+    await runtime().dispatchReceipt(env,now,draft)
+    assert.deepEqual(events.at(-1).event,uncertain.event)
+    assert.equal((await request('get_send_status',{correlation_id:draft_id})).data.status,'uncertain')
+    assert.equal(sql.prepare('SELECT count(*) AS n FROM message_drafts WHERE ticket=?').get(job.ticket).n,1)
+  }
+  const outgoing=await sendFixture(704,cursor,{chat:true,beforeSend,delay})
+  const result=await request('acknowledge',{...selector,cursor})
+  const trace=result.data.timing
+  assert.equal(trace.webhook_accepted_at,accepted)
+  assert.equal(trace.send_queued_at,trace.send_submitted_at)
+  assert.ok(trace.device_claimed_at>=trace.send_queued_at)
+  assert.ok(trace.send_confirmed_at>trace.device_claimed_at)
+  assert.equal(trace.client_submitted_at,whatsapp?trace.send_confirmed_at:null)
+  const stages=(await health()).data.latency.stages
+  assert.equal(stages.queue_to_device_claim.n,1)
+  assert.equal(stages.device_claim_to_confirmation.n,1)
+  assert.equal(stages.confirmation_to_ack.n,1)
+  assert.equal(stages.first_read_to_ack.n,1)
+  assert.equal(stages.acceptance_to_task.n,0)
+  t+=5001
+  // Rotate a listener while the old successful request is in flight.
+  // Its completion must not erase the new listener's pending update.
+  const draft=pending().draft
+  held={started:Promise.withResolvers(),release:Promise.withResolvers()}
+  const finishing=api.dispatchReceipt(env,now,draft)
+  await Promise.race([held.started.promise,finishing.then(()=>assert.fail('expected receipt dispatch'))])
+  const next=receiver(), nextReg=(await notice(next)).result
+  held.release.resolve()
+  await finishing
+  held=null
+  await notice(receipts,{},'events/unsubscribe')
+  assert.equal(pending().draft,draft)
+  await api.dispatchReceipt(env,now,draft)
+  const final=events.at(-1)
+  verify(final,next,nextReg.id)
+  assert.deepEqual(final.event.data,{correlation_id:outgoing,status:'sent',revision:2,at:t})
+  assert.equal(pending(),undefined)
+  const sent=events.length
+  await api.dispatchReceipt(env,now,draft)
+  assert.equal(events.length,sent)
+  assert.equal((await health()).subscription.notifications,'active')
+  // Ending priority while a blocked live reply waits cancels that retry.
+  assert.equal(await finish(await collect(101),page(101,[message(102,100)])),204)
+  await drain()
+  const another=(await request('get_pending',selector)).data
+  await sendFixture(705,another.cursor,{chat:true,stop:true,beforeSend:async()=>{
+    const ticket=randomUUID()
+    sql.prepare('INSERT INTO '+prefix+"_mailbox VALUES(1,?,?,'claimed','')").run(ticket,t+9000)
+    duringWait=async()=>{
+      sql.prepare('DELETE FROM '+prefix+'_mailbox WHERE ticket=?').run(ticket)
+      await request('subscribe',{...target,live_support:false})
+    }
+  }})
+  assert.equal(pending(),undefined)
+  // A cursor and a contact or phone target cannot prove a chat binding.
+  await sendFixture(706,another.cursor,{contact:true})
+  assert.equal(pending(),undefined)
+  await request('acknowledge',{...selector,cursor:another.cursor})
+  await request('subscribe',{...target,live_until:end})
+  // Silence never changes the external case or grants further priority.
+  t=end
+  assert.equal((await health()).subscription.live_support,false)
+  assert.equal((await health()).subscription.status,'active')
+  await request('subscribe',{...target,live_support:true})
+  await request('subscribe',{...target,live_support:false})
+  await register(delivery,selector)
+  await register(delivery,direct)
+  assert.equal((await health()).subscription.live_support,false)
+  assert.equal((await register(delivery,{...target,live_until:end})).result.id,handler.id)
+  assert.equal((await health()).subscription.live_support,false)
+  await request('unsubscribe',selector)
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM receipt_listeners').get().n,0)
+}
+console.log('PASS explicit live deadline, bounded wake recovery, receipt events, late proof, priority and stage timing')
+
 sql.close()
 console.log('PASS 11-tool contract and registration, delayed tasks, 15–30 s fallback concurrent with sends, latency, deduplication, one-shot and persistent acknowledgements')

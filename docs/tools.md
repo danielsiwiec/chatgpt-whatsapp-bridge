@@ -105,13 +105,13 @@ Check `subscription.status` for collection (`active`, `completed`, `expired` or 
 
 ### Handle replies before housekeeping
 
-Use one consumer per conversation. Select it with `subscription_id` or with the original `chat_id` and `transport`.
+Use one consumer per conversation. For `get_pending`, prefer `subscription_id`. The original `chat_id` and `transport` also work. If both IDs are present, the subscription fixes the chat and transport. A conflict returns `subscription_mismatch`. Check the original subscription before continuing. An unknown `subscription_id` returns `subscription_not_found` even when the chat exists. Omitting both IDs returns `subscription_required`. For `acknowledge` and `unsubscribe`, use just one selector, preferably `subscription_id`.
 
 1. On `reply.received`, call `get_pending` first with `data.subscription_id` as `subscription_id` and `data.cursor` as `event_cursor`. The event carries the batch cursor at both `data.cursor` and `cursor`. Its `data.message_id` identifies the first message in the batch. Always read the entire batch.
 2. If another notification arrives first, `earlier_cursor` identifies the oldest outstanding batch. Claim it with `event_cursor`. An empty result with `already_claimed: true` means another reader claimed that page. Let it finish. With `already_handled: true` the page was already acknowledged.
 3. A normal fetch returns `pending`, `chat_id`, `subscription_id` and `messages`. A pending page adds `cursor`, `more_pending`, `replayed` and `timing`. Handle the messages in local arrival order. Deduplicate by `message_id` within the conversation.
-4. For an authorized response, pass the **fetched page’s** `cursor` as `reply_cursor` on `prepare_message` while the page is unacknowledged. This links timing only. It grants no permission and leaves the page pending.
-5. After handling the entire page, call `acknowledge` with the same selector and its fetched `cursor`. Never acknowledge directly from an event or history page. The result includes `status: "acknowledged"`, `cursor`, `repeated`, `timing` and `more_pending`. A repeated acknowledgment is safe. When `more_pending` is true, immediately pass `next_event_cursor` as `event_cursor` to `get_pending`. Drain all pages before maintenance.
+4. For an authorized response, pass the **fetched page’s** `cursor` as `reply_cursor` on `prepare_message` while the page is unacknowledged. Include the matching `chat_id` and explicit transport for live send priority and optional receipt events. A cursor alone links timing only. The page remains pending. The cursor grants no permission.
+5. After handling the entire page, call `acknowledge` with the `subscription_id` and fetched `cursor`. Never acknowledge directly from an event or history page. The result includes `status: "acknowledged"`, `cursor`, `repeated`, `timing` and `more_pending`. A repeated acknowledgment is safe. When `more_pending` is true, immediately pass `next_event_cursor` as `event_cursor` to `get_pending`. Drain all pages before maintenance.
 
 **Interrupted work.** A bounded wait and an event fetch compete for one claim. A plain `get_pending` without `event_cursor` or `wait_seconds` can recover a previously claimed page. If `replayed` is true, check previous actions and send receipts before responding again.
 
@@ -125,20 +125,26 @@ For `subscription_mode_conflict`, keep the current mode or drain the queue and `
 
 ### Live support and timing
 
-`live_support: true` prioritizes the chat for 30 minutes, targeting detection within three seconds. Check `subscription.live_support`, `target_detection_ms` and `fallback_seconds` for the current settings. Repeat it on the same subscription to extend priority or set it to false to return to normal monitoring. Once the connector accepts a live notification, the relay can notify it about the next batch even if the first task has yet to run. A pending retry retains its event ID and position in the notification queue. Processing and acknowledgment still follow arrival order.
+For a persistent monitor, use `live_support: true` for the next 30 minutes or set `live_until` to an absolute end time in Unix milliseconds, up to four hours ahead. A fixed end time survives repeated calls and callback refreshes. Check `subscription.live_until`. If the user still needs live support, call `subscribe` again with a new deadline on the same chat. Set `live_support: false` to stop priority immediately. The persistent monitor continues. Neither setting extends permission to send.
 
-While actively waiting for a reply, a **running** client can call `get_pending` with `wait_seconds: 20` to catch arrivals even when notifications are delayed. The bounded wait accepts 15–30 seconds and returns early when a batch is ready. It cannot wake a sleeping task. ChatGPT controls task scheduling.
+The relay targets detection within three seconds during live support. It can notify the host of the next batch as soon as the previous notification is accepted. If the oldest batch remains unread ten seconds after acceptance, a subsequent device poll can trigger **one** additional wake with the same cursor and first message ID. Use the cursor to claim it. Retries of an individual notification keep their event ID.
 
-Use `get_pending` with `status_only: true` for diagnostics without fetching content or acknowledging replies. Inspect `data.timing` for the current batch, `data.last_acknowledged` for the previous one and `data.latency.stages` for sample count `n`, `p50_ms` and `p95_ms` over the latest 200 batches from the last 24 hours. Stages with no valid observations have null percentiles.
+A running client can use `get_pending` with `wait_seconds: 20` (15–30) as a backup. If the host supports independent tasks, keep a single consumer focused on this conversation while other work proceeds separately. Finish pending replies before saving progress. A webhook or backup check cannot interrupt a busy host task or guarantee a response time. Device sync and host scheduling are outside the relay’s control.
+
+An active subscription confirms local monitoring only. Silence leaves the external conversation’s state unknown. If the other party explicitly resets the session, preserve the case context, reconcile any outstanding sends and ask before restarting unless that action is clearly authorized. Never rejoin a queue or resend based on silence alone.
+
+Use `get_pending` with `status_only: true` to inspect `data.timing` and `data.last_acknowledged` without fetching or claiming messages. Under `data.latency`, `last_incoming_at` is the last detection, `oldest_unread_ms` is time since the oldest unread detection, `overdue_unread` counts batches unread for over ten seconds since detection and `unread_reminders` counts recovery attempts. The window covers up to 200 recent batches from the last 24 hours.
 
 | Timestamps in Unix milliseconds | What they measure |
 | --- | --- |
 | `source_message_at`, `detected_at` | Message timestamp and relay detection. Actual phone arrival (`phone_ingress_at`) is unavailable. |
-| `webhook_sent_at`, `webhook_accepted_at` | First callback attempt and connector acceptance |
-| `task_started_at`, `first_fetch_at` | Actual task start if the runtime supplies it, then first content fetch. Pass a known `task_started_at` on the fetch. Never invent it. |
-| `send_submitted_at`, `send_confirmed_at` | Admission and verified sending for the first linked response. A submitted-only receipt leaves confirmation unknown. Neither proves delivery. |
+| `webhook_sent_at`, `webhook_accepted_at`, `unread_reminder_at` | First callback attempt, connector acceptance and optional reminder attempt |
+| `task_started_at`, `first_fetch_at` | Pass a known runtime start on the first content fetch. Omit it if unavailable. |
+| `send_queued_at`, `device_claimed_at` | Relay admission of the first linked reply and assignment to the device. The legacy `send_submitted_at` also means admission. |
+| `client_submitted_at`, `send_confirmed_at` | Observed submission evidence when available, then verified sending. Neither proves delivery. |
+| `acknowledged_at` | Time the consumer acknowledged the processed page |
 
-If a callback arrived quickly but the response was slow, compare `acceptance_to_task` and `task_to_first_read`. When task start is unavailable, `acceptance_to_first_read` measures their combined delay. Then compare `first_read_to_submission` and `submission_to_confirmation`. A detection target cannot guarantee an answer time.
+Each entry under `data.latency.stages` gives `n`, `p50_ms` and `p95_ms`. Missing or reversed timestamps contribute no samples. Compare `acceptance_to_task` and `task_to_first_read` to locate host delays. Without a task start, use `acceptance_to_first_read`. Then compare `first_read_to_queue`, `queue_to_device_claim`, `device_claim_to_confirmation` and `first_read_to_ack`. Acknowledging before confirmation leaves `confirmation_to_ack` without a sample.
 
 ### Troubleshooting conversation notifications
 
@@ -158,7 +164,7 @@ Use `transport: "whatsapp"` and one existing `contact` or `chat_id`. Review the 
 
 ### Authorization and immutable drafts
 
-When `prepare_message` creates a draft, it returns `data.status: "draft"`, `draft_id`, `expires_at`, `transport`, resolved destination details and either `text` or `file_name` and `size` in bytes. A text draft holds up to 1,500 characters. A draft lasts up to three minutes. A new preparation replaces the pending draft.
+When `prepare_message` creates a draft, it returns `data.status: "draft"`, `draft_id`, `expires_at`, `transport`, resolved destination details and either `text` or `file_name` and `size` in bytes. A text draft holds up to 1,500 characters. A draft lasts up to three minutes. The bridge has one draft slot. A new unlinked draft can replace another unlinked draft. To edit a linked reply, reuse the same `reply_cursor` and transport. Other preparations return `busy` until the slot is free. Never send a draft just to free the slot.
 
 **Default to individual approval.** Show the resolved recipients, transport and complete text verbatim or exact file name and size. Wait for explicit approval of that draft. If anything changes, prepare and review a new draft.
 
@@ -182,11 +188,21 @@ WhatsApp supports PDF, JPEG, PNG and plain UTF-8 text up to **2 MiB**. Each atta
 
 `send_message` returns an asynchronous receipt. Keep `data.correlation_id`, which equals the original `draft_id`. Use it with `get_send_status` for up to 15 minutes after admission. A status check never resubmits the draft.
 
+A status check returns immediately by default. Set `wait_seconds` to 1–20 to wait for a change from `queued` or `uncertain` without occupying the device. Handle pending replies first.
+
+Hosts that support receipt events can register `send.status_changed` once with `{"subscription_id":"…"}` before sending. This optional callback is separate from `reply.received`. Renew or remove it separately. It covers drafts prepared with a fetched `reply_cursor` **and** the matching explicit `chat_id`. The first result is the `queued` receipt. Subsequent device polls can notify the host of the latest observed change. Intermediate states may be skipped.
+
+The event’s `data` contains `correlation_id`, `status`, `revision` (starting at 1) and `at` (observation time in Unix milliseconds). Ignore duplicate or older revisions per correlation ID. On a gap, silence or uncertainty, check `get_send_status` for the authoritative result. A later positive confirmation may follow `uncertain`. A wake never authorizes a new send.
+
+For an immediate status check, send only the correlation ID.
+
 ```json
 {"correlation_id":"34567890-1234-4234-9234-123456789abc"}
 ```
 
 Both calls return `data.status`, `transport`, `correlation_id` and `expires_at`. The Unix millisecond timestamps `queued_at`, `submitted_at`, `confirmed_at` and `last_checked_at` can be null until known. Look for `message_id`, `chat_id`, `attachment_id` and `reason` when available. A linked status check can also return batch `timing`.
+
+During live priority, the relay briefly waits for a busy device slot only if it knows the linked reply has not been admitted. It never interrupts a device operation or resubmits an admitted job.
 
 When the device has claimed a send and can still confirm it, the relay allows 60 seconds from admission for confirmation. A status check never extends the deadline. A definitive failure appears immediately. If the outcome becomes `uncertain`, a late confirmation can still update the same receipt before expiry.
 

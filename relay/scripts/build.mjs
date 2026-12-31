@@ -31,6 +31,7 @@ try {
   await copyFile(join(root, 'drizzle/0002_registration.sql'), join(out, 'drizzle/0002_registration.sql'))
   await copyFile(join(root, 'drizzle/0003_conversations.sql'), join(out, 'drizzle/0003_conversations.sql'))
   await copyFile(join(root, 'drizzle/0004_unified.sql'), join(out, 'drizzle/0004_unified.sql'))
+  await copyFile(join(root, 'drizzle/0005_support.sql'), join(out, 'drizzle/0005_support.sql'))
   await writeFile(join(out, '.openai/hosting.json'), JSON.stringify(config, null, 2) + '\n')
   console.log(check ? 'Relay package verified' : 'Built relay in dist/')
 } finally {
